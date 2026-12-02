@@ -4,12 +4,13 @@
 
 This project is a quiz application with a Java backend. Players can answer questions in singleplayer mode or join a multiplayer room and play together.
 
-The core backend is implemented, and the next phase focuses on deployment and building a responsive React frontend. The goal is a maintainable application that demonstrates sound software engineering and security practices without unnecessary complexity.
+The core backend is implemented and deployed. The next phase focuses on building a responsive React frontend. The goal is a maintainable application that demonstrates sound software engineering and security practices without unnecessary complexity.
 
 ## Links
 
 - **Source code:** https://github.com/ErosiaBjerrum/Quiz
-- **Deployed application:** Not yet available
+- **Deployed backend API:** https://quiz.bybjerrum.dk
+- **React frontend:** Not yet available
 - **Portfolio website:** Not yet available
 
 ## Architecture
@@ -57,7 +58,11 @@ Multiplayer uses WebSockets to send questions, results and room updates to conne
 
 **Authentication**
 
-Users can register and log in. Passwords are hashed with BCrypt. Login returns a JWT signed using HMAC-SHA256 that is valid for two hours. The signing key is supplied through the `JWT_SECRET` environment variable rather than hardcoded in the application. The question import endpoint requires a valid JWT, but the quiz endpoints are currently public.
+Users can register and log in. Passwords are hashed with BCrypt. Login returns a JWT signed using HMAC-SHA256 that is valid for two hours. The signing key is supplied through the `JWT_SECRET` environment variable rather than hardcoded in the application. The quiz endpoints are currently public.
+
+**Role-based access control**
+
+Registered accounts have either the `USER` or `ADMIN` role. New accounts receive `USER` by default, and registration requests cannot assign administrator privileges. Administrator privileges are assigned directly in the database. The question import endpoint requires a valid JWT and an existing account with the `ADMIN` role. Requests with missing or invalid authentication receive 401; authenticated non-administrators receive 403.
 
 **Secret management**
 
@@ -65,7 +70,7 @@ For local development, secrets are stored in a Git-ignored `.env` file. The repo
 
 **Error handling**
 
-The API uses HTTP status codes such as 400 for invalid input, 401 for missing or invalid authentication and 404 when a resource is not found.
+The API uses HTTP status codes such as 400 for invalid input, 401 for missing or invalid authentication, 403 for insufficient permissions and 404 when a resource is not found.
 
 ## Data Model
 
@@ -84,18 +89,18 @@ The main relationships are shown below.
 - **QuizSession:** Stores the selected questions, current question index, quiz phase and optional multiplayer room code.
 - **Contestant:** A player name.
 - **ContestantQuizSession:** Connects players to a quiz session and stores their score, answer status and participant token.
-- **User:** A registered account with a username and BCrypt password hash.
+- **User:** A registered account with a username, BCrypt password hash and role (`USER` or `ADMIN`).
 
 
 ## API Documentation
 
-The backend runs on port `7070` by default.
+The backend runs on port `7070` by default for local development. The production API is available at `https://quiz.bybjerrum.dk` over HTTPS.
 
 
 | Method | Endpoint | Purpose |
 |---|---|---|
 | GET | `/questions` | Get stored questions |
-| POST | `/questions/import` | Import questions from OpenTDB (JWT required) |
+| POST | `/questions/import` | Import questions from OpenTDB (valid JWT and `ADMIN` role required) |
 | POST | `/quizzes` | Start a singleplayer quiz |
 | GET | `/quizzes/{sessionId}/question` | Get the current question |
 | POST | `/quizzes/{sessionId}/answer` | Submit an answer |
@@ -148,7 +153,7 @@ The response includes whether the answer was correct, the correct answer text, p
 - As a player, I want to create a multiplayer room and invite other players using a room code.
 - As a player, I want to see the questions and results at the same time as the other players.
 - As a registered user, I want to log in and receive a token.
-- As an authenticated user, I want to import more questions.
+- As an administrator, I want to import more questions.
 
 ## Running the Project
 
@@ -181,7 +186,7 @@ The application requires a JWT signing secret. Java reads it from the process en
 
    This writes the generated key directly to `.env`. Run this command only for initial setup or intentional key rotation, as it overwrites the file. Rotating the signing key invalidates existing JWTs.
 
-3. In IntelliJ, open **Run → Edit Configurations**, select the `Main` configuration and use the file picker next to **Environment variables** to select the `.env` file. Save the configuration.
+3. In IntelliJ, select the shared `Main` run configuration, which references `$PROJECT_DIR$/.env`. If necessary, verify the file reference under **Run → Edit Configurations**.
 
 The `.env` file is excluded from version control and must be created separately in each local development environment. The `.env.example` template is committed to the repository. Java does not load `.env` files directly; IntelliJ supplies the variables to the Java process. When running outside IntelliJ, provide the variables through the runtime environment instead.
 
@@ -192,9 +197,17 @@ Run the `Main` class. Javalin starts on port `7070`.
 When starting with an empty database, questions must be imported before a quiz can be played:
 
 1. Register a user through `POST /auth/register`.
-2. Log in through `POST /auth/login` to obtain a JWT.
-3. Verify the token through `GET /auth/me` using the `Authorization: Bearer <token>` header.
-4. Import questions through `POST /questions/import` using the same authorization header.
+2. In the local database, grant administrator privileges to the registered account. Replace `YOUR_USERNAME` with the account name:
+
+   ```sql
+   UPDATE app_users SET role = 'ADMIN' WHERE username = 'YOUR_USERNAME';
+   ```
+
+3. Log in through `POST /auth/login` to obtain a JWT.
+4. Verify the token through `GET /auth/me` using the `Authorization: Bearer <token>` header.
+5. Import questions through `POST /questions/import` using the same authorization header.
+
+The repository includes `test.http` with production login and question import requests. Replace placeholders only when running the requests, and do not commit real passwords or JWTs.
 
 ### Run the tests
 
@@ -202,13 +215,17 @@ When starting with an empty database, questions must be imported before a quiz c
 mvn test
 ```
 
-The integration tests use Testcontainers, so Docker must be running.
+The integration tests use Testcontainers, so Docker must be running. In IntelliJ, the suite can also be run through **Maven → Lifecycle → test**.
+
+The backend currently has 25 automated tests, all passing at the time of the security deployment. The production import endpoint was also manually verified: unauthenticated requests return 401, regular users receive 403, and administrators can import questions successfully (201).
 
 ## Deployment
 
-Production deployment is planned using DigitalOcean, Caddy and HTTPS. The React frontend will be developed after the initial backend deployment is in place.
+The backend is deployed on a DigitalOcean server using Docker Compose. Caddy serves the public HTTPS endpoint and forwards API traffic to the Javalin container. PostgreSQL and the backend container are not directly exposed through published host ports.
 
-The backend already supports production database configuration through the following environment variables:
+GitHub Actions builds and publishes the backend Docker image to Docker Hub. Watchtower checks for updated images every five minutes and recreates the backend container when a new image is available. The React frontend deployment is planned for the next phase.
+
+The backend supports production database configuration through the following environment variables:
 
 | Variable | Purpose |
 |---|---|
@@ -219,4 +236,8 @@ The backend already supports production database configuration through the follo
 | `CONNECTION_STR` | JDBC connection URL prefix (the application appends `DB_NAME`) |
 | `JWT_SECRET` | JWT signing and verification key |
 
-Production must use a separate, securely generated JWT secret and dedicated database credentials. Production configuration and deployment instructions will be documented as deployment is implemented.
+Production uses separate database credentials and a separate, securely generated JWT secret. Production secrets are provided through the server-side `.env` file and Docker Compose. The database is stored on a persistent volume.
+
+For the role-based access control update, a database backup was created before adding the `role` column with `USER` as its default and assigning `ADMIN` to the designated administrator. Existing databases without the role column must be migrated before deploying this version.
+
+Administrative question imports are performed through authenticated HTTP requests rather than a dedicated admin frontend.

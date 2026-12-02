@@ -2,17 +2,19 @@
 
 ## Vision
 
-This project is a Java backend for a quiz game. Players can answer questions in singleplayer mode or join a multiplayer room and play together.
+This project is a quiz application with a Java backend. Players can answer questions in singleplayer mode or join a multiplayer room and play together.
+
+The core backend is implemented, and the next phase focuses on deployment and building a responsive React frontend. The goal is a maintainable application that demonstrates sound software engineering and security practices without unnecessary complexity.
 
 ## Links
 
 - **Source code:** https://github.com/ErosiaBjerrum/Quiz
-- **Deployed application:** N/A
-- **Portfolio website:** N/A
+- **Deployed application:** Not yet available
+- **Portfolio website:** Not yet available
 
-# Architecture
+## Architecture
 
-## System Overview
+### System Overview
 
 The backend uses a layered structure:
 
@@ -25,9 +27,9 @@ The backend uses a layered structure:
 
 The project uses Java, Maven, Javalin, JPA/Hibernate, PostgreSQL, Jackson, JWT and WebSockets. Tests use JUnit 5, Rest Assured and Testcontainers.
 
-There is also a small HTML, CSS and JavaScript frontend used for visual testing.
+There is also a small HTML, CSS and JavaScript frontend used for visual testing. A React frontend is planned.
 
-## Architecture Diagram
+### Architecture Diagram
 
 ```text
 Browser / API client
@@ -39,7 +41,7 @@ Browser / API client
        +-- WebSocket --> QuizWebSocketController --> QuizService
 ```
 
-## Key Design Decisions
+### Key Design Decisions
 
 **Separate layers**
 
@@ -55,22 +57,26 @@ Multiplayer uses WebSockets to send questions, results and room updates to conne
 
 **Authentication**
 
-Users can register and log in. Passwords are hashed with BCrypt. Login returns a JWT that is valid for two hours. The question import endpoint requires a valid JWT, but the quiz endpoints are currently public.
+Users can register and log in. Passwords are hashed with BCrypt. Login returns a JWT signed using HMAC-SHA256 that is valid for two hours. The signing key is supplied through the `JWT_SECRET` environment variable rather than hardcoded in the application. The question import endpoint requires a valid JWT, but the quiz endpoints are currently public.
+
+**Secret management**
+
+For local development, secrets are stored in a Git-ignored `.env` file. The repository includes an `.env.example` template without secret values. Development and production use separate signing keys. The backend refuses to start if `JWT_SECRET` is missing or blank. Secrets must never be committed to Git or included in frontend code.
 
 **Error handling**
 
 The API uses HTTP status codes such as 400 for invalid input, 401 for missing or invalid authentication and 404 when a resource is not found.
 
-# Data Model
+## Data Model
 
-## ERD
+### ERD
 
 The main relationships are shown below.
 
 ![ER Diagram](docs/erd.png)
 
 
-## Important Entities
+### Important Entities
 
 - **Question:** The question text, difficulty, category and possible answers.
 - **Answer:** An answer option and a flag showing whether it is correct.
@@ -81,7 +87,7 @@ The main relationships are shown below.
 - **User:** A registered account with a username and BCrypt password hash.
 
 
-# API Documentation
+## API Documentation
 
 The backend runs on port `7070` by default.
 
@@ -135,7 +141,7 @@ Response: `201 Created`
 
 The response includes whether the answer was correct, the correct answer text, points earned and total score.
 
-# User Stories
+## User Stories
 
 - As a player, I want to choose a quiz difficulty and number of questions.
 - As a player, I want to answer questions and see my score.
@@ -144,12 +150,73 @@ The response includes whether the answer was correct, the correct answer text, p
 - As a registered user, I want to log in and receive a token.
 - As an authenticated user, I want to import more questions.
 
-# Running the Project
+## Running the Project
 
-- Install Java and Maven, and start a local PostgreSQL database named `quiz`.
-- The local database settings in `HibernateConfig` use username `postgres` and password `postgres`. Change these for your own setup.
-- Set the `JWT_SECRET` environment variable before starting the application.
-- Run the `Main` class. Javalin starts on port `7070`.
-- When starting with an empty database, questions must be imported before a quiz can be played. First, register a user through `/auth/register` and log in through `/auth/login`. Then use the returned JWT to import questions from OpenTDB through `/questions/import`.
+### Prerequisites
 
-Run the tests with `mvn test`. The integration tests use Testcontainers, so Docker must be running.
+- Java (compatible with the version configured in `pom.xml`)
+- Maven
+- PostgreSQL
+- Docker (required for integration tests, and optionally for running PostgreSQL locally)
+- IntelliJ IDEA (recommended for local backend development)
+
+### Database setup
+
+Start a local PostgreSQL database named `quiz` on port `5432`. The current local defaults in `HibernateConfig` are username `postgres` and password `postgres`. These are development-only credentials and must not be used in production.
+
+### Environment configuration
+
+The application requires a JWT signing secret. Java reads it from the process environment using `System.getenv("JWT_SECRET")`.
+
+1. Copy `.env.example` to `.env` in the project root (next to `pom.xml`).
+2. Generate a cryptographically secure random key with at least 256 bits of entropy. On Windows, run the following PowerShell commands from the project root:
+
+   ```powershell
+   $bytes = New-Object byte[] 32
+   $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+   $rng.GetBytes($bytes)
+   $rng.Dispose()
+   "JWT_SECRET=$([Convert]::ToBase64String($bytes))" | Set-Content -Encoding ascii .env
+   ```
+
+   This writes the generated key directly to `.env`. Run this command only for initial setup or intentional key rotation, as it overwrites the file. Rotating the signing key invalidates existing JWTs.
+
+3. In IntelliJ, open **Run → Edit Configurations**, select the `Main` configuration and use the file picker next to **Environment variables** to select the `.env` file. Save the configuration.
+
+The `.env` file is excluded from version control and must be created separately in each local development environment. The `.env.example` template is committed to the repository. Java does not load `.env` files directly; IntelliJ supplies the variables to the Java process. When running outside IntelliJ, provide the variables through the runtime environment instead.
+
+### Start the backend
+
+Run the `Main` class. Javalin starts on port `7070`.
+
+When starting with an empty database, questions must be imported before a quiz can be played:
+
+1. Register a user through `POST /auth/register`.
+2. Log in through `POST /auth/login` to obtain a JWT.
+3. Verify the token through `GET /auth/me` using the `Authorization: Bearer <token>` header.
+4. Import questions through `POST /questions/import` using the same authorization header.
+
+### Run the tests
+
+```bash
+mvn test
+```
+
+The integration tests use Testcontainers, so Docker must be running.
+
+## Deployment
+
+Production deployment is planned using DigitalOcean, Caddy and HTTPS. The React frontend will be developed after the initial backend deployment is in place.
+
+The backend already supports production database configuration through the following environment variables:
+
+| Variable | Purpose |
+|---|---|
+| `DEPLOYED` | Selects the deployed configuration when present |
+| `DB_NAME` | Database name |
+| `DB_USERNAME` | Database username |
+| `DB_PASSWORD` | Database password |
+| `CONNECTION_STR` | JDBC connection URL prefix (the application appends `DB_NAME`) |
+| `JWT_SECRET` | JWT signing and verification key |
+
+Production must use a separate, securely generated JWT secret and dedicated database credentials. Production configuration and deployment instructions will be documented as deployment is implemented.

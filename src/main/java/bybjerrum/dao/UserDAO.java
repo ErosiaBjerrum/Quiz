@@ -46,4 +46,10 @@ public class UserDAO {
         }
     }
 
+    public User findById(Long id) {
+        try (EntityManager em = emf.createEntityManager()) {
+            return em.find(User.class, id);
+        }
+    }
+
 }

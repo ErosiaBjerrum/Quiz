@@ -23,6 +23,10 @@ public class User {
     @Column(nullable = false)
     private String passwordHash;
 
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false)
+    private Role role = Role.USER;
+
     // Hashes the password before saving it,
     // so the original password is never stored in the database.
     public User(String username, String password) {

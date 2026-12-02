@@ -18,6 +18,9 @@ import bybjerrum.controller.SecurityController;
 import bybjerrum.dao.UserDAO;
 import bybjerrum.security.TokenService;
 import bybjerrum.routes.SecurityRoutes;
+import bybjerrum.entity.Role;
+import bybjerrum.entity.User;
+import io.javalin.http.ForbiddenResponse;
 import com.auth0.jwt.exceptions.JWTVerificationException;
 import io.javalin.Javalin;
 import io.javalin.http.UnauthorizedResponse;
@@ -125,11 +128,22 @@ public class ApplicationConfig {
             }
 
             String token = authHeader.substring(7);
+            Long userId;
 
             try {
-                tokenService.validateToken(token);
+                userId = tokenService.verifyToken(token);
             } catch (JWTVerificationException | NumberFormatException e) {
                 throw new UnauthorizedResponse("Invalid or expired token");
+            }
+
+            User user = userDAO.findById(userId);
+
+            if (user == null) {
+                throw new UnauthorizedResponse("User not found");
+            }
+
+            if (user.getRole() != Role.ADMIN) {
+                throw new ForbiddenResponse("Administrator access required");
             }
         });
 

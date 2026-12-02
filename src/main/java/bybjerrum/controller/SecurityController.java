@@ -22,8 +22,13 @@ public class SecurityController {
 
     public void register(Context ctx) {
 
-        RegisterRequestDTO request =
-                ctx.bodyAsClass(RegisterRequestDTO.class);
+        RegisterRequestDTO request;
+
+        try {
+            request = ctx.bodyAsClass(RegisterRequestDTO.class);
+        } catch (Exception e) {
+            throw new BadRequestResponse("Invalid registration data");
+        }
 
         validateCredentials(request.getUsername(), request.getPassword());
 

@@ -12,6 +12,9 @@ import bybjerrum.entity.Difficulty;
 import bybjerrum.entity.Question;
 import bybjerrum.provider.QuestionProvider;
 import bybjerrum.security.TokenService;
+import bybjerrum.dao.UserDAO;
+import bybjerrum.entity.User;
+import jakarta.persistence.EntityManager;
 import io.javalin.Javalin;
 import io.restassured.http.ContentType;
 import jakarta.persistence.EntityManagerFactory;
@@ -27,6 +30,8 @@ import static org.hamcrest.Matchers.*;
 class QuestionControllerTest {
 
     private Javalin app;
+    private String adminToken;
+    private String userToken;
 
     @BeforeEach
     void setUp() {
@@ -36,6 +41,27 @@ class QuestionControllerTest {
 
         CategoryDAO categoryDAO = new CategoryDAO(emf);
         QuestionDAO questionDAO = new QuestionDAO(emf);
+
+        UserDAO userDAO = new UserDAO(emf);
+
+        User admin = userDAO.createUser("admin", "testpassword");
+        User user = userDAO.createUser("regularuser", "testpassword");
+
+        try (EntityManager em = emf.createEntityManager()) {
+            em.getTransaction().begin();
+
+            em.createNativeQuery(
+                            "UPDATE app_users SET role = 'ADMIN' WHERE id = :id")
+                    .setParameter("id", admin.getId())
+                    .executeUpdate();
+
+            em.getTransaction().commit();
+        }
+
+        TokenService tokenService = new TokenService("test-secret");
+
+        adminToken = tokenService.generateToken(admin.getId());
+        userToken = tokenService.generateToken(user.getId());
 
         Category category =
                 categoryDAO.create(new Category("Geografi"));
@@ -74,7 +100,7 @@ class QuestionControllerTest {
         );
 
         app = new ApplicationConfig()
-                .createApp(emf, testProvider, new TokenService("test-secret"))
+                .createApp(emf, testProvider, tokenService)
                 .start(0);
     }
 
@@ -120,12 +146,10 @@ class QuestionControllerTest {
     @Test
     void importQuestionsSavesQuestionWithAnswers() {
 
-        String token = new TokenService("test-secret").generateToken(1L);
-
         given()
                 .baseUri("http://localhost")
                 .port(app.port())
-                .header("Authorization", "Bearer " + token)
+                .header("Authorization", "Bearer " + adminToken)
                 .when()
                 .post("/questions/import")
                 .then()
@@ -154,13 +178,11 @@ class QuestionControllerTest {
     @Test
     void importQuestionsDoesNotCreateDuplicates() {
 
-        String token = new TokenService("test-secret").generateToken(1L);
-
         for (int i = 0; i < 2; i++) {
             given()
                     .baseUri("http://localhost")
                     .port(app.port())
-                    .header("Authorization", "Bearer " + token)
+                    .header("Authorization", "Bearer " + adminToken)
                     .when()
                     .post("/questions/import")
                     .then()
@@ -189,6 +211,61 @@ class QuestionControllerTest {
                 .statusCode(401);
     }
 
+    @Test
+    void importQuestionsAsRegularUserReturns403() {
+        given()
+                .baseUri("http://localhost")
+                .port(app.port())
+                .header("Authorization", "Bearer " + userToken)
+                .when()
+                .post("/questions/import")
+                .then()
+                .statusCode(403);
+    }
+
+    @Test
+    void importQuestionsWithInvalidTokenReturns401() {
+        given()
+                .baseUri("http://localhost")
+                .port(app.port())
+                .header("Authorization", "Bearer invalid-token")
+                .when()
+                .post("/questions/import")
+                .then()
+                .statusCode(401);
+    }
+
+    @Test
+    void importQuestionsWithNonExistingUserReturns401() {
+        String token = new TokenService("test-secret")
+                .generateToken(Long.MAX_VALUE);
+
+        given()
+                .baseUri("http://localhost")
+                .port(app.port())
+                .header("Authorization", "Bearer " + token)
+                .when()
+                .post("/questions/import")
+                .then()
+                .statusCode(401);
+    }
+
+    @Test
+    void registerCannotGrantAdminRole() {
+        given()
+                .baseUri("http://localhost")
+                .port(app.port())
+                .contentType(ContentType.JSON)
+                .body(Map.of(
+                        "username", "newuser",
+                        "password", "testpassword",
+                        "role", "ADMIN"
+                ))
+                .when()
+                .post("/auth/register")
+                .then()
+                .statusCode(400);
+    }
 
 
 }

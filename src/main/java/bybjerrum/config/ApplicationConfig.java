@@ -20,6 +20,8 @@ import bybjerrum.security.TokenService;
 import bybjerrum.routes.SecurityRoutes;
 import bybjerrum.entity.Role;
 import bybjerrum.entity.User;
+import bybjerrum.controller.CategoryController;
+import bybjerrum.routes.CategoryRoutes;
 import io.javalin.http.ForbiddenResponse;
 import com.auth0.jwt.exceptions.JWTVerificationException;
 import io.javalin.Javalin;
@@ -55,6 +57,12 @@ public class ApplicationConfig {
         SecurityController securityController =
                 new SecurityController(userDAO, tokenService);
         CategoryDAO categoryDAO = new CategoryDAO(emf);
+        CategoryController categoryController =
+                new CategoryController(categoryDAO);
+
+        CategoryRoutes categoryRoutes =
+                new CategoryRoutes(categoryController);
+
         ContestantDAO contestantDAO = new ContestantDAO(emf);
         QuizSessionDAO quizSessionDAO = new QuizSessionDAO(emf);
         ContestantQuizSessionDAO participationDAO =
@@ -157,6 +165,7 @@ public class ApplicationConfig {
         });
 
         questionRoutes.register(app);
+        categoryRoutes.register(app);
 
         QuizWebSocketController webSocketController =
                 new QuizWebSocketController(quizService);

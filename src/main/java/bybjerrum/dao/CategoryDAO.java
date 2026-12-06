@@ -4,6 +4,7 @@ import bybjerrum.entity.Category;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
 import lombok.RequiredArgsConstructor;
+import java.util.List;
 
 @RequiredArgsConstructor
 public class CategoryDAO {
@@ -35,6 +36,15 @@ public class CategoryDAO {
                     .getResultStream()
                     .findFirst()
                     .orElse(null);
+        }
+    }
+
+    public List<Category> getAll() {
+        try (EntityManager em = emf.createEntityManager()) {
+            return em.createQuery(
+                    "SELECT c FROM Category c ORDER BY c.name",
+                    Category.class
+            ).getResultList();
         }
     }
 

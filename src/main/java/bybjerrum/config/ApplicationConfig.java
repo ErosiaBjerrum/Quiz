@@ -88,6 +88,15 @@ public class ApplicationConfig {
 
         Javalin app = Javalin.create(config -> {
 
+            config.bundledPlugins.enableCors(cors -> {
+                cors.addRule(rule -> {
+                    rule.allowHost(
+                            "http://localhost:5173",
+                            "https://quiz.bybjerrum.dk"
+                    );
+                });
+            });
+
             config.router.apiBuilder(
                     QuizRoutes.getRoutes(quizController)
             );

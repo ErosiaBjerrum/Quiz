@@ -26,6 +26,14 @@ public class CategoryDAO {
         }
     }
 
+    public List<Category> getByIds(List<Long> ids) {
+        try (EntityManager em = emf.createEntityManager()) {
+            return em.createQuery("SELECT c FROM Category c WHERE c.id IN :ids", Category.class)
+                    .setParameter("ids", ids)
+                    .getResultList();
+        }
+    }
+
     public Category getByName(String name) {
         try (EntityManager em = emf.createEntityManager()) {
             return em.createQuery(

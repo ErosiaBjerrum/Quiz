@@ -50,6 +50,26 @@ public class QuestionDAO {
         }
     }
 
+    public List<Question> getQuestionsForFilters(List<Difficulty> difficulties, List<Category> categories) {
+        try (EntityManager em = emf.createEntityManager()) {
+            String jpql = "SELECT q FROM Question q JOIN FETCH q.category WHERE q.difficulty IS NOT NULL";
+            if (!difficulties.isEmpty()) {
+                jpql += " AND q.difficulty IN :difficulties";
+            }
+            if (!categories.isEmpty()) {
+                jpql += " AND q.category IN :categories";
+            }
+            TypedQuery<Question> query = em.createQuery(jpql, Question.class);
+            if (!difficulties.isEmpty()) {
+                query.setParameter("difficulties", difficulties);
+            }
+            if (!categories.isEmpty()) {
+                query.setParameter("categories", categories);
+            }
+            return query.getResultList();
+        }
+    }
+
      // Fetches random questions from the database.
      // Difficulty and category are optional filters.
     public List<Question> getRandomQuestions(

@@ -6,6 +6,7 @@ import bybjerrum.service.QuizService;
 import io.javalin.http.Context;
 import bybjerrum.dao.CategoryDAO;
 import bybjerrum.entity.Category;
+import bybjerrum.entity.Difficulty;
 import bybjerrum.entity.QuizSession;
 import bybjerrum.entity.Question;
 import bybjerrum.mapper.QuestionMapper;
@@ -13,6 +14,7 @@ import io.javalin.http.BadRequestResponse;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import lombok.RequiredArgsConstructor;
 import lombok.Setter;
 
@@ -25,18 +27,7 @@ public class QuizController {
     private final CategoryDAO categoryDAO;
 
     public void startQuiz(Context ctx) {
-
-        StartQuizRequestDTO request =
-                ctx.bodyAsClass(StartQuizRequestDTO.class);
-
-        Category category = getCategory(request);
-
-        QuizSession session = quizService.startQuiz(
-                request.getUsername(),
-                request.getNumberOfQuestions(),
-                request.getDifficulty(),
-                category
-        );
+        QuizSession session = createSession(ctx, false);
 
         ctx.status(201).json(Map.of(
                 "sessionId", session.getId()
@@ -44,18 +35,7 @@ public class QuizController {
     }
 
     public void createMultiplayerRoom(Context ctx) {
-
-        StartQuizRequestDTO request =
-                ctx.bodyAsClass(StartQuizRequestDTO.class);
-
-        Category category = getCategory(request);
-
-        QuizSession session = quizService.createMultiplayerRoom(
-                request.getUsername(),
-                request.getNumberOfQuestions(),
-                request.getDifficulty(),
-                category
-        );
+        QuizSession session = createSession(ctx, true);
 
         ContestantQuizSession host =
                 quizService.getHostParticipation(session.getId());
@@ -136,18 +116,34 @@ public class QuizController {
         ctx.json(participants);
     }
 
-    private Category getCategory(StartQuizRequestDTO request) {
-        if (request.getCategoryId() == null) {
-            return null;
-        }
-
-        Category category = categoryDAO.getByID(request.getCategoryId());
-
-        if (category == null) {
+    private QuizSession createSession(Context ctx, boolean multiplayer) {
+        StartQuizRequestDTO request = ctx.bodyAsClass(StartQuizRequestDTO.class);
+        String username = request.getUsername();
+        int count = request.getNumberOfQuestions();
+        List<Difficulty> difficulties = readFilter(request.getDifficulties(), request.getDifficulty(), "difficulties");
+        List<Long> categoryIds = readFilter(request.getCategoryIds(), request.getCategoryId(), "categoryIds");
+        List<Category> categories = categoryIds.isEmpty() ? List.of() : categoryDAO.getByIds(categoryIds);
+        if (categories.size() != categoryIds.size()) {
             throw new BadRequestResponse("Invalid category ID");
         }
 
-        return category;
+        if (request.getDifficulties() == null && request.getCategoryIds() == null) {
+            Category category = categories.isEmpty() ? null : categories.getFirst();
+            return multiplayer
+                    ? quizService.createMultiplayerRoom(username, count, request.getDifficulty(), category)
+                    : quizService.startQuiz(username, count, request.getDifficulty(), category);
+        }
+        return multiplayer
+                ? quizService.createMultiplayerRoomWithFilters(username, count, difficulties, categories)
+                : quizService.startQuizWithFilters(username, count, difficulties, categories);
+    }
+
+    private <T> List<T> readFilter(List<T> values, T legacyValue, String field) {
+        if (values == null) return legacyValue == null ? List.of() : List.of(legacyValue);
+        if (legacyValue != null || values.isEmpty() || values.stream().anyMatch(Objects::isNull)) {
+            throw new BadRequestResponse("Invalid " + field);
+        }
+        return values.stream().distinct().toList();
     }
 
 }

@@ -9,9 +9,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -126,6 +131,71 @@ class QuizServiceTest {
         QuizSession updatedSession = quizSessionDAO.getById(session.getId());
 
         assertEquals(1, updatedSession.getCurrentQuestionIndex());
+    }
+
+    @Test
+    void acceptsOnlyOneOfTwoConcurrentIdenticalSingleplayerAnswers() throws Exception {
+        assertSingleplayerAnswerRace(true);
+    }
+
+    @Test
+    void acceptsOnlyOneOfTwoConcurrentDifferentSingleplayerAnswers() throws Exception {
+        assertSingleplayerAnswerRace(false);
+    }
+
+    private void assertSingleplayerAnswerRace(boolean sameAnswer) throws Exception {
+        QuizSession session = quizService.startQuiz("Testspiller", 5, Difficulty.EASY, null);
+        int sessionId = session.getId();
+        Question first = quizService.getCurrentQuestion(sessionId);
+        Answer correct = first.getAnswers().stream().filter(Answer::isCorrect).findFirst().orElseThrow();
+        Answer second = sameAnswer ? correct
+                : first.getAnswers().stream().filter(answer -> !answer.isCorrect()).findFirst().orElseThrow();
+        var ready = new CountDownLatch(2);
+        var start = new CountDownLatch(1);
+
+        QuizAnswerResponseDTO accepted;
+        try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+            var requests = List.of(correct, second).stream().map(answer -> executor.submit(() -> {
+                ready.countDown();
+                assertTrue(start.await(5, TimeUnit.SECONDS));
+                try {
+                    QuizAnswerResponseDTO response = quizService.submitAnswer(sessionId, answer.getId());
+                    assertEquals(answer.isCorrect(), response.isCorrect());
+                    return response;
+                } catch (IllegalArgumentException duplicate) {
+                    assertEquals("Invalid answer ID", duplicate.getMessage());
+                    return null;
+                }
+            })).toList();
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            start.countDown();
+            var responses = new ArrayList<QuizAnswerResponseDTO>();
+            for (var request : requests) {
+                responses.add(request.get(5, TimeUnit.SECONDS));
+            }
+            var acceptedResponses = responses.stream().filter(Objects::nonNull).toList();
+            assertEquals(1, acceptedResponses.size());
+            accepted = acceptedResponses.getFirst();
+        }
+
+        int expectedScore = accepted.isCorrect() ? 2 : 0;
+        assertEquals(expectedScore, accepted.getPointsEarned());
+        assertEquals(expectedScore, accepted.getTotalScore());
+        assertEquals(1, quizService.getQuizStatus(sessionId).getAnsweredQuestions());
+        assertEquals(expectedScore, quizService.getQuizStatus(sessionId).getScore());
+
+        for (int i = 1; i < session.getNumberOfQuestions(); i++) {
+            Question next = quizService.getCurrentQuestion(sessionId);
+            Long wrongAnswerId = next.getAnswers().stream()
+                    .filter(answer -> !answer.isCorrect()).findFirst().orElseThrow().getId();
+            quizService.submitAnswer(sessionId, wrongAnswerId);
+        }
+
+        assertThrows(IllegalArgumentException.class, () -> quizService.submitAnswer(sessionId, correct.getId()));
+        var result = quizService.getQuizStatus(sessionId);
+        assertTrue(result.isFinished());
+        assertEquals(5, result.getAnsweredQuestions());
+        assertEquals(expectedScore, result.getScore());
     }
 
     @Test

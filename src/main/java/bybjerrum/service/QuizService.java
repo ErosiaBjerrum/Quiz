@@ -25,6 +25,8 @@ public class QuizService {
     private final QuizSessionDAO quizSessionDAO;
     private final ContestantQuizSessionDAO contestantQuizSessionDAO;
     private final QuestionDAO questionDAO;
+    private static final int MAX_PLAYERS = 10;
+    private static final int MIN_PLAYERS = 2;
 
     public QuizSession startQuiz(
             String username,
@@ -32,6 +34,22 @@ public class QuizService {
             Difficulty difficulty,
             Category category) {
 
+        validateSettings(username, numberOfQuestions);
+        List<Question> questions = questionDAO.getRandomQuestions(numberOfQuestions, difficulty, category);
+        return saveSession(username, numberOfQuestions, difficulty, category, questions);
+    }
+
+    public QuizSession startQuizWithFilters(String username, int numberOfQuestions,
+                                           List<Difficulty> difficulties, List<Category> categories) {
+        validateSettings(username, numberOfQuestions);
+        List<Question> candidates = questionDAO.getQuestionsForFilters(difficulties, categories);
+        List<Question> questions = QuestionSelection.balanced(candidates, numberOfQuestions);
+        Difficulty difficulty = difficulties.size() == 1 ? difficulties.getFirst() : null;
+        Category category = categories.size() == 1 ? categories.getFirst() : null;
+        return saveSession(username, numberOfQuestions, difficulty, category, questions);
+    }
+
+    private void validateSettings(String username, int numberOfQuestions) {
         if (username == null || username.isBlank()) {
             throw new IllegalArgumentException("Username is required");
         }
@@ -45,9 +63,10 @@ public class QuizService {
                     "Number of questions must be 5, 10, 15 or 20");
         }
 
-        List<Question> questions = questionDAO.getRandomQuestions(
-                numberOfQuestions, difficulty, category);
+    }
 
+    private QuizSession saveSession(String username, int numberOfQuestions,
+                                    Difficulty difficulty, Category category, List<Question> questions) {
         if (questions.size() < numberOfQuestions) {
             throw new IllegalArgumentException(
                     "Not enough questions available");
@@ -100,23 +119,30 @@ public class QuizService {
 
         return switch (difficulty) {
 
+            case VERY_EASY -> 1;
             case EASY -> 2;
             case MEDIUM -> 3;
-            case HARD  -> 4;
+            case HARD -> 4;
+            case VERY_HARD -> 5;
         };
     }
 
     public QuizAnswerResponseDTO submitAnswer(int sessionId, Long answerId) {
+        return contestantQuizSessionDAO.withLockedQuizParticipation(sessionId,
+                (session, participation) -> applySingleplayerAnswer(session, participation, answerId));
+    }
 
-        QuizSession session = getQuizSession(sessionId);
-
+    private QuizAnswerResponseDTO applySingleplayerAnswer(
+            QuizSession session, ContestantQuizSession participation, Long answerId) {
+        if (session == null) {
+            throw new NotFoundResponse("Quiz not found");
+        }
+        if (session.getRoomCode() != null) {
+            throw new IllegalArgumentException("Singleplayer session required");
+        }
         if (session.isFinished()) {
             throw new IllegalArgumentException("Quiz already finished");
         }
-
-        ContestantQuizSession participation =
-                contestantQuizSessionDAO.getBySessionId(sessionId);
-
         if (participation == null) {
             throw new IllegalArgumentException("Contestant not found");
         }
@@ -137,7 +163,6 @@ public class QuizService {
                     participation.getScore() + pointsEarned
             );
 
-            contestantQuizSessionDAO.update(participation);
         }
 
         session.setCurrentQuestionIndex(index + 1);
@@ -145,8 +170,6 @@ public class QuizService {
         if (session.getCurrentQuestionIndex() >= session.getQuestions().size()) {
             session.setFinished(true);
         }
-
-        quizSessionDAO.update(session);
 
         return new QuizAnswerResponseDTO(
                 correct,
@@ -190,8 +213,15 @@ public class QuizService {
             Difficulty difficulty,
             Category category) {
 
-        QuizSession session = startQuiz(
-                username, numberOfQuestions, difficulty, category);
+        return openRoom(startQuiz(username, numberOfQuestions, difficulty, category));
+    }
+
+    public QuizSession createMultiplayerRoomWithFilters(String username, int numberOfQuestions,
+                                                        List<Difficulty> difficulties, List<Category> categories) {
+        return openRoom(startQuizWithFilters(username, numberOfQuestions, difficulties, categories));
+    }
+
+    private QuizSession openRoom(QuizSession session) {
 
         ContestantQuizSession hostParticipation =
                 contestantQuizSessionDAO.getBySessionId(session.getId());
@@ -245,7 +275,7 @@ public class QuizService {
             throw new BadRequestResponse("Username already taken in this room");
         }
 
-        if (participants.size() >= 4) {
+        if (participants.size() >= MAX_PLAYERS) {
             throw new BadRequestResponse("Room is full");
         }
 
@@ -289,6 +319,13 @@ public class QuizService {
             throw new BadRequestResponse("Quiz has already started");
         }
 
+        List<ContestantQuizSession> participants =
+                contestantQuizSessionDAO.getAllBySessionId(sessionId);
+
+        if (participants.size() < MIN_PLAYERS) {
+            throw new BadRequestResponse("Not enough players to start the quiz");
+        }
+
         session.setPhase(QuizPhase.QUESTION);
         quizSessionDAO.update(session);
 
@@ -299,6 +336,9 @@ public class QuizService {
     public ContestantQuizSession getParticipant(
             int sessionId, String participantToken) {
 
+        if (participantToken == null || participantToken.isBlank()) {
+            throw new ForbiddenResponse("Invalid participant token");
+        }
         ContestantQuizSession participation =
                 contestantQuizSessionDAO.getByToken(participantToken);
 
@@ -308,6 +348,26 @@ public class QuizService {
         }
 
         return participation;
+    }
+
+    public enum LeaveOutcome {
+        PARTICIPANT_LEFT, HOST_LEFT, ALREADY_FINISHED
+    }
+
+    public LeaveOutcome leaveMultiplayerQuiz(int sessionId, String participantToken) {
+        ContestantQuizSession participant = getParticipant(sessionId, participantToken);
+        QuizSession session = getMultiplayerRoom(sessionId);
+
+        if (session.getPhase() == QuizPhase.FINISHED) {
+            return LeaveOutcome.ALREADY_FINISHED;
+        }
+        if (participant.getContestant().getId() == session.getHostContestantId()) {
+            finishMultiplayerQuiz(session);
+            return LeaveOutcome.HOST_LEFT;
+        }
+
+        contestantQuizSessionDAO.delete(participant);
+        return LeaveOutcome.PARTICIPANT_LEFT;
     }
 
     public void submitMultiplayerAnswer(
@@ -429,9 +489,7 @@ public class QuizService {
         session.setCurrentQuestionIndex(session.getCurrentQuestionIndex() + 1);
 
         if (session.getCurrentQuestionIndex() >= session.getQuestions().size()) {
-            session.setPhase(QuizPhase.FINISHED);
-            session.setFinished(true);
-            quizSessionDAO.update(session);
+            finishMultiplayerQuiz(session);
             return null;
         }
 
@@ -448,6 +506,12 @@ public class QuizService {
 
         return session.getQuestions()
                 .get(session.getCurrentQuestionIndex());
+    }
+
+    private void finishMultiplayerQuiz(QuizSession session) {
+        session.setPhase(QuizPhase.FINISHED);
+        session.setFinished(true);
+        quizSessionDAO.update(session);
     }
 
     public QuizSession getQuizSession(int sessionId) {

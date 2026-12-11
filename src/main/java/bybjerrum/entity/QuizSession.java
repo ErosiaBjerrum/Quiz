@@ -39,6 +39,9 @@ public class QuizSession {
     private String roomCode;
     private Integer hostContestantId;
 
+    @Enumerated(EnumType.STRING)
+    private ScoringMode scoringMode;
+
     public QuizSession(int numberOfQuestions, Difficulty difficulty, Category category) {
         this.numberOfQuestions = numberOfQuestions;
         this.difficulty = difficulty;

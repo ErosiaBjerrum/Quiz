@@ -17,6 +17,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -239,34 +241,33 @@ class QuizServiceTest {
     @Test
     void testCreateAndJoinMultiplayerRoom() {
 
-        QuizSession session = quizService.createMultiplayerRoom(
-                "Host", 5, Difficulty.EASY, null).getQuizSession();
+        ContestantQuizSession host = quizService.createMultiplayerRoom("Host", 5, Difficulty.EASY, null, null);
+        QuizSession session = host.getQuizSession();
 
         assertNotNull(session.getRoomCode());
         assertEquals(4, session.getRoomCode().length());
         assertEquals(QuizPhase.LOBBY, session.getPhase());
+        assertEquals(ScoringMode.CLASSIC, session.getScoringMode());
 
-        ContestantQuizSession player =
-                quizService.joinMultiplayerRoom(
-                        session.getRoomCode(), "Player2");
+        ContestantQuizSession player = joinPlayer(session);
 
         assertNotNull(player.getParticipantToken());
         assertEquals(List.of("Host", "Player2"),
-                quizService.getRoomParticipants(session.getId(), player.getParticipantToken()));
+                quizService.getRoomParticipants(session.getId(), player.getParticipantToken(),
+                        Set.of(host.getParticipantToken(), player.getParticipantToken())));
     }
 
     @Test
     void testMultiplayerScoring() {
 
         ContestantQuizSession host = quizService.createMultiplayerRoom(
-                "Host", 5, Difficulty.EASY, null);
+                "Host", 5, Difficulty.EASY, null, ScoringMode.CLASSIC);
         QuizSession session = host.getQuizSession();
 
-        ContestantQuizSession player =
-                quizService.joinMultiplayerRoom(session.getRoomCode(), "Player2");
+        ContestantQuizSession player = joinPlayer(session);
 
         Question question = quizService.startMultiplayerQuiz(
-                session.getId(), host.getParticipantToken());
+                session.getId(), host.getParticipantToken(), Set.of(host.getParticipantToken(), player.getParticipantToken()));
 
         Long correctId = question.getAnswers().stream()
                 .filter(Answer::isCorrect)
@@ -277,10 +278,10 @@ class QuizServiceTest {
                 .findFirst().orElseThrow().getId();
 
         quizService.submitMultiplayerAnswer(
-                session.getId(), host.getParticipantToken(), correctId);
+                session.getId(), host.getParticipantToken(), correctId, 29_999);
 
         quizService.submitMultiplayerAnswer(
-                session.getId(), player.getParticipantToken(), wrongId);
+                session.getId(), player.getParticipantToken(), wrongId, 0);
 
         quizService.finishMultiplayerQuestion(session.getId());
 
@@ -295,14 +296,13 @@ class QuizServiceTest {
     void testConcurrentMultiplayerAnswers() throws Exception {
 
         ContestantQuizSession host = quizService.createMultiplayerRoom(
-                "Host", 5, Difficulty.EASY, null);
+                "Host", 5, Difficulty.EASY, null, ScoringMode.SPEED_BONUS);
         QuizSession session = host.getQuizSession();
 
-        ContestantQuizSession player =
-                quizService.joinMultiplayerRoom(session.getRoomCode(), "Player2");
+        ContestantQuizSession player = joinPlayer(session);
 
         Question question = quizService.startMultiplayerQuiz(
-                session.getId(), host.getParticipantToken());
+                session.getId(), host.getParticipantToken(), Set.of(host.getParticipantToken(), player.getParticipantToken()));
 
         Long correctId = question.getAnswers().stream()
                 .filter(Answer::isCorrect)
@@ -310,17 +310,22 @@ class QuizServiceTest {
 
         CompletableFuture<Void> hostAnswer = CompletableFuture.runAsync(() ->
                 quizService.submitMultiplayerAnswer(
-                        session.getId(), host.getParticipantToken(), correctId));
+                        session.getId(), host.getParticipantToken(), correctId, 0));
 
         CompletableFuture<Void> playerAnswer = CompletableFuture.runAsync(() ->
                 quizService.submitMultiplayerAnswer(
-                        session.getId(), player.getParticipantToken(), correctId));
+                        session.getId(), player.getParticipantToken(), correctId, 30_000));
 
         CompletableFuture.allOf(hostAnswer, playerAnswer)
                 .get(5, TimeUnit.SECONDS);
 
         assertTrue(quizService.haveAllParticipantsAnswered(session.getId()));
+        quizService.finishMultiplayerQuestion(session.getId());
+        assertEquals(java.util.Map.of("Host", 1_000, "Player2", 500), quizService.getMultiplayerScores(session.getId()));
     }
 
 
+    private ContestantQuizSession joinPlayer(QuizSession session) {
+        return quizService.joinMultiplayerRoom(session.getId(), "Player2", UUID.randomUUID().toString());
+    }
 }

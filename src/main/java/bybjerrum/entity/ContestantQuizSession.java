@@ -28,6 +28,7 @@ public class ContestantQuizSession {
     private String participantToken;
     private boolean answeredCurrentQuestion;
     private Long selectedAnswerId;
+    private Long answerElapsedMillis;
 
     public ContestantQuizSession(Contestant contestant, QuizSession quizSession) {
         this.contestant = contestant;

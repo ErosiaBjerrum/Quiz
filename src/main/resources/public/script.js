@@ -8,6 +8,7 @@ const resultScreen = document.getElementById("result-screen");
 const lobbyScreen = document.getElementById("lobby-screen");
 const countdownScreen = document.getElementById("countdown-screen");
 const leaderboardScreen = document.getElementById("leaderboard-screen");
+const interruptedScreen = document.getElementById("interrupted-screen");
 const startButton = document.getElementById("start-button");
 const createRoomButton = document.getElementById("create-room-button");
 const joinRoomButton = document.getElementById("join-room-button");
@@ -32,6 +33,8 @@ function showScreen(screen) {
     lobbyScreen.hidden = screen !== lobbyScreen;
     countdownScreen.hidden = screen !== countdownScreen;
     leaderboardScreen.hidden = screen !== leaderboardScreen;
+    interruptedScreen.hidden = screen !== interruptedScreen;
+    document.getElementById("score-display").hidden = Boolean(multiplayerSocket);
     errorMessage.textContent = "";
 }
 
@@ -68,8 +71,8 @@ async function createMultiplayerRoom() {
     const numberOfQuestions = Number(document.getElementById("question-count").value);
     const difficulty = document.getElementById("difficulty").value || null;
 
-    if (!username) {
-        errorMessage.textContent = "Skriv dit navn først.";
+    if (!username || [...username].length > 15) {
+        errorMessage.textContent = "Spillernavnet skal være mellem 1 og 15 tegn.";
         return;
     }
 
@@ -107,8 +110,12 @@ async function joinMultiplayerRoom() {
     const username = document.getElementById("username").value.trim();
     const roomCode = document.getElementById("join-code").value.trim();
 
-    if (!username || !roomCode) {
-        errorMessage.textContent = "Udfyld både navn og rumkode.";
+    if (!username || [...username].length > 15) {
+        errorMessage.textContent = "Spillernavnet skal være mellem 1 og 15 tegn.";
+        return;
+    }
+    if (!roomCode) {
+        errorMessage.textContent = "Udfyld rumkoden.";
         return;
     }
 
@@ -198,8 +205,7 @@ function connectMultiplayerSocket() {
     };
     socket.onclose = () => {
         if (socket !== multiplayerSocket || !resultScreen.hidden) return;
-        restartQuiz();
-        showError(new Error("Forbindelsen til quizzen er afbrudt."));
+        interruptMultiplayerQuiz("Forbindelsen til quizzen er afbrudt.");
     };
     socket.onmessage = event => {
         if (socket !== multiplayerSocket) return;
@@ -223,19 +229,19 @@ function connectMultiplayerSocket() {
             return;
         }
         if (event.data === "HOST_LEFT") {
-            restartQuiz();
-            showError(new Error("Værten har forladt quizzen."));
+            interruptMultiplayerQuiz("Værten har forladt quizzen.");
+            return;
+        }
+        if (event.data === "NOT_ENOUGH_PLAYERS") {
+            interruptMultiplayerQuiz("Der er ikke længere nok spillere til at fortsætte quizzen");
             return;
         }
         if (event.data.startsWith("LEADERBOARD:")) {
             const { questions, scores } = JSON.parse(event.data.slice("LEADERBOARD:".length));
-            const ranking = Object.entries(scores).sort(([, first], [, second]) => second - first);
-            let rank = 0;
-            document.getElementById("leaderboard-scores").replaceChildren(...ranking.map(([name, score], index) => {
-                if (index === 0 || score !== ranking[index - 1][1]) rank = index + 1;
+            document.getElementById("leaderboard-scores").replaceChildren(...rankScores(scores).map(({ name, score, rank }) => {
                 const entry = document.createElement("li");
                 entry.value = rank;
-                entry.textContent = `${name}: ${score} point`;
+                entry.textContent = `${name}: ${score.toLocaleString("da-DK")} point`;
                 return entry;
             }));
             document.getElementById("leaderboard-caption").textContent = `Stilling efter ${questions}/${totalQuestions} spørgsmål`;
@@ -244,24 +250,14 @@ function connectMultiplayerSocket() {
             showScreen(leaderboardScreen);
             return;
         }
-        if (event.data === "QUIZ_FINISHED") {
-            document.getElementById("final-score").textContent =
-                document.getElementById("score-display").textContent;
+        if (event.data.startsWith("QUIZ_FINISHED:")) {
+            const scores = JSON.parse(event.data.slice("QUIZ_FINISHED:".length));
+            document.getElementById("final-score").textContent = rankScores(scores)
+                .map(({ name, score, rank }) => `${rank}. ${name}: ${score.toLocaleString("da-DK")} point`)
+                .join(" | ");
 
             showScreen(resultScreen);
             return;
-        }
-        if (event.data.startsWith("{")) {
-            const data = JSON.parse(event.data);
-
-            if (!data.answers) {
-                const scores = Object.entries(data)
-                    .map(([name, score]) => `${name}: ${score} point`)
-                    .join(" | ");
-
-                document.getElementById("score-display").textContent = scores;
-                return;
-            }
         }
         if (event.data.startsWith("CORRECT_ANSWER:")) {
             clearInterval(quizTimerInterval);
@@ -489,6 +485,12 @@ async function showResult() {
     }
 }
 
+function interruptMultiplayerQuiz(message) {
+    restartQuiz();
+    showScreen(interruptedScreen);
+    document.getElementById("interruption-message").textContent = message;
+}
+
 // Start forfra uden at genindlæse siden
 function restartQuiz() {
     if (multiplayerSocket) {
@@ -513,6 +515,12 @@ function updateQuestionNumber() {
         `Spørgsmål ${answeredQuestions + 1} af ${totalQuestions}`;
 }
 
+function rankScores(scores) {
+    const players = Object.entries(scores).sort(([, first], [, second]) => second - first);
+    const points = [...new Set(players.map(([, score]) => score))];
+    return players.map(([name, score]) => ({ name, score, rank: points.indexOf(score) + 1 }));
+}
+
 // Tilknyt funktionerne til knapperne
 startButton.addEventListener("click", startQuiz);
 nextButton.addEventListener("click", () => {
@@ -527,6 +535,7 @@ document.getElementById("continue-multiplayer-button").addEventListener("click",
     if (multiplayerSocket?.readyState === WebSocket.OPEN) multiplayerSocket.send("CONTINUE");
 });
 restartButton.addEventListener("click", restartQuiz);
+document.getElementById("interruption-home").addEventListener("click", restartQuiz);
 createRoomButton.addEventListener("click", createMultiplayerRoom);
 joinRoomButton.addEventListener("click", () => {
     showScreen(lobbyScreen);

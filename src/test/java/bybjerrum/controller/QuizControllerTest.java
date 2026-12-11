@@ -296,7 +296,7 @@ class QuizControllerTest {
         }
 
         quizRequest(room).get(participants).then().statusCode(200)
-                .header("Cache-Control", equalTo("no-store")).body("", contains("Testspiller"));
+                .header("Cache-Control", equalTo("no-store")).body("", empty());
         quizRequest(singleplayer).get("/quizzes/rooms/" + singleplayer.sessionId() + "/participants")
                 .then().statusCode(404);
         quizRequest(room).get(room.path("question")).then().statusCode(404);

@@ -55,16 +55,8 @@ public class QuizController {
         String roomCode = request.get("roomCode");
         String username = request.get("username");
 
-        ContestantQuizSession participation =
-                quizService.joinMultiplayerRoom(roomCode, username);
-        webSocketController.notifyParticipantsUpdated(participation.getQuizSession().getId());
-
-        ctx.header("Cache-Control", "no-store").status(200).json(Map.of(
-                "sessionId", participation.getQuizSession().getId(),
-                "roomCode", participation.getQuizSession().getRoomCode(),
-                "participantToken", participation.getParticipantToken(),
-                "totalQuestions", participation.getQuizSession().getNumberOfQuestions()
-        ));
+        QuizWebSocketController.RoomJoin join = webSocketController.prepareRoomJoin(roomCode, username);
+        ctx.header("Cache-Control", "no-store").status(200).json(join);
     }
 
     public void getCurrentQuestion(Context ctx) {
@@ -113,7 +105,7 @@ public class QuizController {
         int sessionId = Integer.parseInt(ctx.pathParam("sessionId"));
 
         List<String> participants =
-                quizService.getRoomParticipants(sessionId, ctx.header(PARTICIPANT_TOKEN_HEADER));
+                webSocketController.getRoomParticipants(sessionId, ctx.header(PARTICIPANT_TOKEN_HEADER));
 
         ctx.header("Cache-Control", "no-store").json(participants);
     }
@@ -132,11 +124,11 @@ public class QuizController {
         if (request.getDifficulties() == null && request.getCategoryIds() == null) {
             Category category = categories.isEmpty() ? null : categories.getFirst();
             return multiplayer
-                    ? quizService.createMultiplayerRoom(username, count, request.getDifficulty(), category)
+                    ? quizService.createMultiplayerRoom(username, count, request.getDifficulty(), category, request.getScoringMode())
                     : quizService.startQuiz(username, count, request.getDifficulty(), category);
         }
         return multiplayer
-                ? quizService.createMultiplayerRoomWithFilters(username, count, difficulties, categories)
+                ? quizService.createMultiplayerRoomWithFilters(username, count, difficulties, categories, request.getScoringMode())
                 : quizService.startQuizWithFilters(username, count, difficulties, categories);
     }
 

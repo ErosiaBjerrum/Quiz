@@ -25,7 +25,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -107,8 +106,10 @@ class QuizFiltersTest {
     }
 
     @Test
-    void multiplayerUsesTheFilteredQuestionsAndAwardsTheSamePoints() throws Exception {
-        JsonNode room = post("/quizzes/rooms", settings("Vært", 5), 201);
+    void speedBonusUsesFilteredQuestionsAndIgnoresMissingAndLateAnswers() throws Exception {
+        var settings = new java.util.HashMap<>(settings("Vært", 5));
+        settings.put("scoringMode", "SPEED_BONUS");
+        JsonNode room = post("/quizzes/rooms", settings, 201);
         int sessionId = room.get("sessionId").asInt();
         String hostToken = room.get("participantToken").asText();
         JsonNode guest = post("/quizzes/rooms/join",
@@ -116,31 +117,56 @@ class QuizFiltersTest {
         assertEquals(5, guest.get("totalQuestions").asInt());
 
         BlockingQueue<String> messages = new LinkedBlockingQueue<>();
+        BlockingQueue<String> guestMessages = new LinkedBlockingQueue<>();
         URI uri = URI.create("ws://localhost:" + app.port() + "/ws/quiz/" + sessionId);
         try (HttpClient client = HttpClient.newHttpClient()) {
             WebSocket hostSocket = connect(client, uri, messages, hostToken);
-            WebSocket guestSocket = connect(client, uri, new LinkedBlockingQueue<>(), guest.get("participantToken").asText());
+            WebSocket guestSocket = connect(client, uri, guestMessages, guest.get("participantToken").asText());
             try {
+                assertEquals("PARTICIPANTS_UPDATED", messages.poll(5, TimeUnit.SECONDS));
                 hostSocket.sendText("START", true).get(5, TimeUnit.SECONDS);
                 var questions = new HashSet<Long>();
-                int total = 0;
+                int hostMax = 0;
+                int guestMax = 0;
                 for (int round = 0; round < 5; round++) {
                     JsonNode question = nextJson(messages);
                     assertTrue(questions.add(question.get("id").asLong()));
                     String text = question.get("text").asText();
                     assertTrue(text.startsWith("Natur") || text.startsWith("Historie"), text);
-                    total += pointsFor(question);
+                    assertEquals(30_000, question.get("deadline").asLong() - question.get("serverTime").asLong());
+                    hostMax += pointsFor(question) * 500;
                     long answerId = correctAnswerId(question);
-                    CompletableFuture.allOf(
-                            hostSocket.sendText("ANSWER:" + answerId, true),
-                            guestSocket.sendText("ANSWER:" + answerId, true)
-                    ).get(5, TimeUnit.SECONDS);
-                    JsonNode scores = nextJson(messages);
-                    assertEquals(total, scores.get("Vært").asInt());
-                    assertEquals(total, scores.get("Gæst").asInt());
+                    hostSocket.sendText("ANSWER:" + answerId, true).get(5, TimeUnit.SECONDS);
+                    assertEquals("ANSWER_RECEIVED", messages.poll(5, TimeUnit.SECONDS));
+                    if (round < 4) {
+                        guestMax += pointsFor(question) * 500;
+                        guestSocket.sendText("ANSWER:" + answerId, true).get(5, TimeUnit.SECONDS);
+                    }
+                    assertEquals("CORRECT_ANSWER_ID:" + answerId, messages.poll(35, TimeUnit.SECONDS));
+                    assertEquals("CORRECT_ANSWER:Korrekt", messages.poll(5, TimeUnit.SECONDS));
+                    if (round == 4) {
+                        guestSocket.sendText("ANSWER:" + answerId, true).get(5, TimeUnit.SECONDS);
+                        String reply;
+                        do {
+                            reply = guestMessages.poll(5, TimeUnit.SECONDS);
+                            assertNotNull(reply);
+                        } while (!reply.startsWith("ERROR:"));
+                        assertEquals("ERROR: Question is not active", reply);
+                    }
                     hostSocket.sendText("NEXT", true).get(5, TimeUnit.SECONDS);
                 }
-                assertEquals("QUIZ_FINISHED", messages.poll(5, TimeUnit.SECONDS));
+                String finalMessage = messages.poll(5, TimeUnit.SECONDS);
+                assertNotNull(finalMessage);
+                assertTrue(finalMessage.startsWith("QUIZ_FINISHED:"));
+                JsonNode finalScores = JSON.readTree(finalMessage.substring("QUIZ_FINISHED:".length()));
+                assertTrue(finalScores.get("Vært").asInt() >= hostMax / 2 && finalScores.get("Vært").asInt() <= hostMax);
+                assertTrue(finalScores.get("Gæst").asInt() >= guestMax / 2 && finalScores.get("Gæst").asInt() <= guestMax);
+                String guestFinal;
+                do {
+                    guestFinal = guestMessages.poll(5, TimeUnit.SECONDS);
+                    assertNotNull(guestFinal);
+                } while (!guestFinal.startsWith("QUIZ_FINISHED:"));
+                assertEquals(finalMessage, guestFinal);
             } finally {
                 hostSocket.abort();
                 guestSocket.abort();

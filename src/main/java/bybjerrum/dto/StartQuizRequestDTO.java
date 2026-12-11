@@ -1,6 +1,7 @@
 package bybjerrum.dto;
 
 import bybjerrum.entity.Difficulty;
+import bybjerrum.entity.ScoringMode;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
@@ -18,4 +19,5 @@ public class StartQuizRequestDTO {
     private Long categoryId;
     private List<Difficulty> difficulties;
     private List<Long> categoryIds;
+    private ScoringMode scoringMode;
 }

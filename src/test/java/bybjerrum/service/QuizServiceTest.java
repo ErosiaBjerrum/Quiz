@@ -119,6 +119,7 @@ class QuizServiceTest {
                 session.getId(), participantToken, correctAnswerId);
 
         assertTrue(response.isCorrect());
+        assertEquals(correctAnswerId, response.getCorrectAnswerId());
 
         assertEquals(2, response.getPointsEarned());
         assertEquals(2, response.getTotalScore());
@@ -250,8 +251,8 @@ class QuizServiceTest {
                         session.getRoomCode(), "Player2");
 
         assertNotNull(player.getParticipantToken());
-        assertEquals(2,
-                quizService.getRoomParticipants(session.getId(), player.getParticipantToken()).size());
+        assertEquals(List.of("Host", "Player2"),
+                quizService.getRoomParticipants(session.getId(), player.getParticipantToken()));
     }
 
     @Test

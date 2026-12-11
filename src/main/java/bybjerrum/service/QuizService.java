@@ -3,6 +3,7 @@ package bybjerrum.service;
 import bybjerrum.dto.QuizAnswerResponseDTO;
 import bybjerrum.entity.*;
 
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -156,7 +157,7 @@ public class QuizService {
 
         boolean correct = isCorrectAnswer(question, answerId);
 
-        String correctAnswer = findCorrectAnswer(question);
+        Answer correctAnswer = findCorrectAnswer(question);
 
         int pointsEarned = 0;
 
@@ -177,7 +178,8 @@ public class QuizService {
 
         return new QuizAnswerResponseDTO(
                 correct,
-                correctAnswer,
+                correctAnswer.getText(),
+                correctAnswer.getId(),
                 pointsEarned,
                 participation.getScore()
         );
@@ -287,19 +289,21 @@ public class QuizService {
     }
 
     public List<String> getRoomParticipants(int sessionId, String participantToken) {
-        requireRoomParticipant(sessionId, participantToken);
+        int hostId = requireRoomParticipant(sessionId, participantToken).getQuizSession().getHostContestantId();
 
         return contestantQuizSessionDAO.getAllBySessionId(sessionId)
                 .stream()
+                .sorted(Comparator.comparing(participation -> participation.getContestant().getId() != hostId))
                 .map(participation -> participation.getContestant().getUsername())
                 .toList();
     }
 
-    public void requireRoomParticipant(int sessionId, String participantToken) {
+    public ContestantQuizSession requireRoomParticipant(int sessionId, String participantToken) {
         ContestantQuizSession participant = getParticipant(sessionId, participantToken);
         if (participant.getQuizSession().getRoomCode() == null) {
             throw new NotFoundResponse("Multiplayer room not found");
         }
+        return participant;
     }
 
     public Question startMultiplayerQuiz(int sessionId, String participantToken) {
@@ -464,13 +468,12 @@ public class QuizService {
         return scores;
     }
 
-    public String getCorrectAnswer(int sessionId) {
+    public Answer getCorrectAnswer(int sessionId) {
         Question question = currentQuestion(getMultiplayerRoom(sessionId));
         return findCorrectAnswer(question);
     }
 
-    public Question nextMultiplayerQuestion(int sessionId, String participantToken) {
-
+    public QuizSession requireMultiplayerResult(int sessionId, String participantToken) {
         QuizSession session = getMultiplayerRoom(sessionId);
 
         ContestantQuizSession participant =
@@ -483,6 +486,11 @@ public class QuizService {
         if (session.getPhase() != QuizPhase.RESULT) {
             throw new BadRequestResponse("Quiz is not showing results");
         }
+        return session;
+    }
+
+    public Question nextMultiplayerQuestion(int sessionId, String participantToken) {
+        QuizSession session = requireMultiplayerResult(sessionId, participantToken);
 
         session.setCurrentQuestionIndex(session.getCurrentQuestionIndex() + 1);
 
@@ -532,10 +540,10 @@ public class QuizService {
         return session;
     }
 
-    private String findCorrectAnswer(Question question) {
+    private Answer findCorrectAnswer(Question question) {
         for (Answer answer : question.getAnswers()) {
             if (answer.isCorrect()) {
-                return answer.getText();
+                return answer;
             }
         }
 

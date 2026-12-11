@@ -9,6 +9,7 @@ public class QuizAnswerResponseDTO {
 
     private boolean correct;
     private String correctAnswer;
+    private Long correctAnswerId;
     private int pointsEarned;
     private int totalScore;
 }

@@ -80,6 +80,38 @@ button:disabled {
     text-align: center;
 }
 
+#countdown-screen {
+    position: fixed;
+    inset: 0;
+    z-index: 1;
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+    padding: 0;
+    border-radius: 0;
+    background: radial-gradient(ellipse at center, #17234a, #080b19 72%);
+    color: #fffdf6;
+    font-size: clamp(8rem, 42vmin, 25rem);
+    font-weight: 750;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+}
+
+#countdown-screen > span {
+    animation: shrink-countdown 1s linear both;
+}
+
+@keyframes shrink-countdown {
+    from { transform: scale(1.7); }
+    to { transform: scale(.65); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    #countdown-screen > span {
+        animation: none;
+    }
+}
+
 /* Skjul inaktive skærme og knapper */
 [hidden] {
     display: none !important;

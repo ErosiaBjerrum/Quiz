@@ -64,6 +64,8 @@
     <button id="start-multiplayer-button" hidden>Start quiz</button>
 </section>
 
+<section id="countdown-screen" role="status" hidden></section>
+
 <!-- QUIZSKÆRM -->
 <section id="quiz-screen" hidden>
     <h2 id="question-number">Spørgsmål 1</h2>
@@ -76,6 +78,14 @@
     <p id="score-display">Point: 0</p>
 
     <button id="next-button" hidden>Næste spørgsmål</button>
+</section>
+
+<section id="leaderboard-screen" hidden>
+    <h2>Pointtavle</h2>
+    <p id="leaderboard-caption"></p>
+    <ol id="leaderboard-scores"></ol>
+    <button id="continue-multiplayer-button" hidden>Fortsæt quizzen</button>
+    <p id="leaderboard-waiting" role="status" hidden>Venter på, at værten fortsætter quizzen…</p>
 </section>
 
 <!-- RESULTATSKÆRM -->

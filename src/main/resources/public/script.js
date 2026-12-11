@@ -6,6 +6,8 @@ const startScreen = document.getElementById("start-screen");
 const quizScreen = document.getElementById("quiz-screen");
 const resultScreen = document.getElementById("result-screen");
 const lobbyScreen = document.getElementById("lobby-screen");
+const countdownScreen = document.getElementById("countdown-screen");
+const leaderboardScreen = document.getElementById("leaderboard-screen");
 const startButton = document.getElementById("start-button");
 const createRoomButton = document.getElementById("create-room-button");
 const joinRoomButton = document.getElementById("join-room-button");
@@ -28,6 +30,8 @@ function showScreen(screen) {
     quizScreen.hidden = screen !== quizScreen;
     resultScreen.hidden = screen !== resultScreen;
     lobbyScreen.hidden = screen !== lobbyScreen;
+    countdownScreen.hidden = screen !== countdownScreen;
+    leaderboardScreen.hidden = screen !== leaderboardScreen;
     errorMessage.textContent = "";
 }
 
@@ -156,23 +160,26 @@ async function updateParticipantList() {
 
 let quizTimerInterval = null;
 
-function startQuizTimer() {
+function startQuizTimer(endTime) {
     clearInterval(quizTimerInterval);
 
-    let secondsLeft = 30;
+
     const timerDisplay = document.getElementById("quiz-timer");
+    timerDisplay.hidden = false;
+    timerDisplay.style.display = "";
 
-    timerDisplay.textContent = `Tid tilbage: ${secondsLeft} sekunder`;
-
-    quizTimerInterval = setInterval(() => {
-        secondsLeft--;
+    function updateTimer() {
+        const secondsLeft = Math.max(0, Math.ceil((endTime - performance.now()) / 1000));
 
         timerDisplay.textContent = `Tid tilbage: ${secondsLeft} sekunder`;
 
         if (secondsLeft <= 0) {
             clearInterval(quizTimerInterval);
         }
-    }, 1000);
+    }
+
+    quizTimerInterval = setInterval(updateTimer, 100);
+    updateTimer();
 }
 
 function connectMultiplayerSocket() {
@@ -183,6 +190,8 @@ function connectMultiplayerSocket() {
     multiplayerSocket = socket;
     const startMultiplayerButton = document.getElementById("start-multiplayer-button");
     startMultiplayerButton.disabled = true;
+    let clockRequestedAt;
+    let serverClockOffset;
 
     socket.onopen = () => {
         if (socket === multiplayerSocket) socket.send(`AUTH:${roomToken}`);
@@ -195,13 +204,44 @@ function connectMultiplayerSocket() {
     socket.onmessage = event => {
         if (socket !== multiplayerSocket) return;
         if (event.data === "READY") {
+            clockRequestedAt = performance.now();
+            socket.send("CLOCK");
             startMultiplayerButton.disabled = false;
             updateParticipantList();
+            return;
+        }
+        if (event.data.startsWith("CLOCK:")) {
+            const serverTime = Number(event.data.slice("CLOCK:".length));
+            serverClockOffset = serverTime - (clockRequestedAt + performance.now()) / 2;
+            return;
+        }
+        if (event.data.startsWith("COUNTDOWN:")) {
+            const digit = document.createElement("span");
+            digit.textContent = event.data.slice("COUNTDOWN:".length);
+            showScreen(countdownScreen);
+            countdownScreen.replaceChildren(digit);
             return;
         }
         if (event.data === "HOST_LEFT") {
             restartQuiz();
             showError(new Error("Værten har forladt quizzen."));
+            return;
+        }
+        if (event.data.startsWith("LEADERBOARD:")) {
+            const { questions, scores } = JSON.parse(event.data.slice("LEADERBOARD:".length));
+            const ranking = Object.entries(scores).sort(([, first], [, second]) => second - first);
+            let rank = 0;
+            document.getElementById("leaderboard-scores").replaceChildren(...ranking.map(([name, score], index) => {
+                if (index === 0 || score !== ranking[index - 1][1]) rank = index + 1;
+                const entry = document.createElement("li");
+                entry.value = rank;
+                entry.textContent = `${name}: ${score} point`;
+                return entry;
+            }));
+            document.getElementById("leaderboard-caption").textContent = `Stilling efter ${questions}/${totalQuestions} spørgsmål`;
+            document.getElementById("continue-multiplayer-button").hidden = !isHost;
+            document.getElementById("leaderboard-waiting").hidden = isHost;
+            showScreen(leaderboardScreen);
             return;
         }
         if (event.data === "QUIZ_FINISHED") {
@@ -225,6 +265,7 @@ function connectMultiplayerSocket() {
         }
         if (event.data.startsWith("CORRECT_ANSWER:")) {
             clearInterval(quizTimerInterval);
+            document.getElementById("quiz-timer").hidden = true;
 
             document.querySelectorAll("#answer-options button").forEach(button => {
                 button.disabled = true;
@@ -235,7 +276,9 @@ function connectMultiplayerSocket() {
             document.getElementById("answer-feedback").textContent =
                 "Korrekt svar: " + correctAnswer;
             document.getElementById("next-button").hidden = !isHost;
-            document.getElementById("next-button").textContent = "Næste spørgsmål";
+            document.getElementById("next-button").textContent = answeredQuestions === totalQuestions
+                ? "Se resultatet"
+                : answeredQuestions % 5 === 0 ? "Vis pointtavle" : "Næste spørgsmål";
             return;
         }
         if (event.data.startsWith("{")) {
@@ -247,7 +290,8 @@ function connectMultiplayerSocket() {
                 updateQuestionNumber();
                 answeredQuestions++;
 
-                startQuizTimer();
+                const clockOffset = serverClockOffset ?? (question.serverTime - performance.now());
+                startQuizTimer(question.deadline - clockOffset);
 
                 document.getElementById("question-text").textContent = question.text;
 
@@ -477,6 +521,10 @@ nextButton.addEventListener("click", () => {
     } else {
         nextQuestion();
     }
+});
+
+document.getElementById("continue-multiplayer-button").addEventListener("click", () => {
+    if (multiplayerSocket?.readyState === WebSocket.OPEN) multiplayerSocket.send("CONTINUE");
 });
 restartButton.addEventListener("click", restartQuiz);
 createRoomButton.addEventListener("click", createMultiplayerRoom);

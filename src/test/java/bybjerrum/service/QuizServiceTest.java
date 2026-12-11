@@ -83,15 +83,13 @@ class QuizServiceTest {
     @Test
     void testStartQuiz() {
 
-        QuizSession session = quizService.startQuiz(
+        ContestantQuizSession participation = quizService.startQuiz(
                 "Testspiller", 5, Difficulty.EASY, null);
+        QuizSession session = participation.getQuizSession();
 
         assertEquals(5, session.getQuestions().size());
 
-        ContestantQuizSession participation =
-                participationDAO.getBySessionId(session.getId());
-
-        assertNotNull(participation);
+        assertNotNull(participation.getParticipantToken());
 
         assertEquals("Testspiller",
                 participation.getContestant().getUsername());
@@ -104,10 +102,12 @@ class QuizServiceTest {
     @Test
     void testSubmitCorrectAnswer() {
 
-        QuizSession session = quizService.startQuiz(
+        ContestantQuizSession player = quizService.startQuiz(
                 "Testspiller", 5, Difficulty.EASY, null);
 
-        Question question = quizService.getCurrentQuestion(session.getId());
+        QuizSession session = player.getQuizSession();
+        String participantToken = player.getParticipantToken();
+        Question question = quizService.getCurrentQuestion(session.getId(), participantToken);
 
         Long correctAnswerId = question.getAnswers().stream()
                 .filter(Answer::isCorrect)
@@ -116,7 +116,7 @@ class QuizServiceTest {
                 .getId();
 
         QuizAnswerResponseDTO response = quizService.submitAnswer(
-                session.getId(), correctAnswerId);
+                session.getId(), participantToken, correctAnswerId);
 
         assertTrue(response.isCorrect());
 
@@ -144,9 +144,11 @@ class QuizServiceTest {
     }
 
     private void assertSingleplayerAnswerRace(boolean sameAnswer) throws Exception {
-        QuizSession session = quizService.startQuiz("Testspiller", 5, Difficulty.EASY, null);
+        ContestantQuizSession player = quizService.startQuiz("Testspiller", 5, Difficulty.EASY, null);
+        QuizSession session = player.getQuizSession();
         int sessionId = session.getId();
-        Question first = quizService.getCurrentQuestion(sessionId);
+        String participantToken = player.getParticipantToken();
+        Question first = quizService.getCurrentQuestion(sessionId, participantToken);
         Answer correct = first.getAnswers().stream().filter(Answer::isCorrect).findFirst().orElseThrow();
         Answer second = sameAnswer ? correct
                 : first.getAnswers().stream().filter(answer -> !answer.isCorrect()).findFirst().orElseThrow();
@@ -159,7 +161,7 @@ class QuizServiceTest {
                 ready.countDown();
                 assertTrue(start.await(5, TimeUnit.SECONDS));
                 try {
-                    QuizAnswerResponseDTO response = quizService.submitAnswer(sessionId, answer.getId());
+                    QuizAnswerResponseDTO response = quizService.submitAnswer(sessionId, participantToken, answer.getId());
                     assertEquals(answer.isCorrect(), response.isCorrect());
                     return response;
                 } catch (IllegalArgumentException duplicate) {
@@ -181,18 +183,19 @@ class QuizServiceTest {
         int expectedScore = accepted.isCorrect() ? 2 : 0;
         assertEquals(expectedScore, accepted.getPointsEarned());
         assertEquals(expectedScore, accepted.getTotalScore());
-        assertEquals(1, quizService.getQuizStatus(sessionId).getAnsweredQuestions());
-        assertEquals(expectedScore, quizService.getQuizStatus(sessionId).getScore());
+        assertEquals(1, quizService.getQuizStatus(sessionId, participantToken).getAnsweredQuestions());
+        assertEquals(expectedScore, quizService.getQuizStatus(sessionId, participantToken).getScore());
 
         for (int i = 1; i < session.getNumberOfQuestions(); i++) {
-            Question next = quizService.getCurrentQuestion(sessionId);
+            Question next = quizService.getCurrentQuestion(sessionId, participantToken);
             Long wrongAnswerId = next.getAnswers().stream()
                     .filter(answer -> !answer.isCorrect()).findFirst().orElseThrow().getId();
-            quizService.submitAnswer(sessionId, wrongAnswerId);
+            quizService.submitAnswer(sessionId, participantToken, wrongAnswerId);
         }
 
-        assertThrows(IllegalArgumentException.class, () -> quizService.submitAnswer(sessionId, correct.getId()));
-        var result = quizService.getQuizStatus(sessionId);
+        assertThrows(IllegalArgumentException.class,
+                () -> quizService.submitAnswer(sessionId, participantToken, correct.getId()));
+        var result = quizService.getQuizStatus(sessionId, participantToken);
         assertTrue(result.isFinished());
         assertEquals(5, result.getAnsweredQuestions());
         assertEquals(expectedScore, result.getScore());
@@ -201,13 +204,15 @@ class QuizServiceTest {
     @Test
     void testQuizFinishesAfterLastQuestion() {
 
-        QuizSession session = quizService.startQuiz(
+        ContestantQuizSession player = quizService.startQuiz(
                 "Testspiller", 5, Difficulty.EASY, null);
+        QuizSession session = player.getQuizSession();
+        String participantToken = player.getParticipantToken();
 
         for (int i = 0; i < 5; i++) {
 
             Question question =
-                    quizService.getCurrentQuestion(session.getId());
+                    quizService.getCurrentQuestion(session.getId(), participantToken);
 
             Long correctAnswerId = question.getAnswers().stream()
                     .filter(Answer::isCorrect)
@@ -215,7 +220,7 @@ class QuizServiceTest {
                     .orElseThrow()
                     .getId();
 
-            quizService.submitAnswer(session.getId(), correctAnswerId);
+            quizService.submitAnswer(session.getId(), participantToken, correctAnswerId);
         }
 
         QuizSession updatedSession =
@@ -234,7 +239,7 @@ class QuizServiceTest {
     void testCreateAndJoinMultiplayerRoom() {
 
         QuizSession session = quizService.createMultiplayerRoom(
-                "Host", 5, Difficulty.EASY, null);
+                "Host", 5, Difficulty.EASY, null).getQuizSession();
 
         assertNotNull(session.getRoomCode());
         assertEquals(4, session.getRoomCode().length());
@@ -246,17 +251,15 @@ class QuizServiceTest {
 
         assertNotNull(player.getParticipantToken());
         assertEquals(2,
-                quizService.getRoomParticipants(session.getId()).size());
+                quizService.getRoomParticipants(session.getId(), player.getParticipantToken()).size());
     }
 
     @Test
     void testMultiplayerScoring() {
 
-        QuizSession session = quizService.createMultiplayerRoom(
+        ContestantQuizSession host = quizService.createMultiplayerRoom(
                 "Host", 5, Difficulty.EASY, null);
-
-        ContestantQuizSession host =
-                quizService.getHostParticipation(session.getId());
+        QuizSession session = host.getQuizSession();
 
         ContestantQuizSession player =
                 quizService.joinMultiplayerRoom(session.getRoomCode(), "Player2");
@@ -290,11 +293,9 @@ class QuizServiceTest {
     @Test
     void testConcurrentMultiplayerAnswers() throws Exception {
 
-        QuizSession session = quizService.createMultiplayerRoom(
+        ContestantQuizSession host = quizService.createMultiplayerRoom(
                 "Host", 5, Difficulty.EASY, null);
-
-        ContestantQuizSession host =
-                quizService.getHostParticipation(session.getId());
+        QuizSession session = host.getQuizSession();
 
         ContestantQuizSession player =
                 quizService.joinMultiplayerRoom(session.getRoomCode(), "Player2");

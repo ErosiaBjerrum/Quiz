@@ -21,26 +21,27 @@ import lombok.Setter;
 @RequiredArgsConstructor
 public class QuizController {
 
+    private static final String PARTICIPANT_TOKEN_HEADER = "X-Quiz-Token";
+
     private final QuizService quizService;
     @Setter
     private QuizWebSocketController webSocketController;
     private final CategoryDAO categoryDAO;
 
     public void startQuiz(Context ctx) {
-        QuizSession session = createSession(ctx, false);
+        ContestantQuizSession participant = createSession(ctx, false);
 
-        ctx.status(201).json(Map.of(
-                "sessionId", session.getId()
+        ctx.header("Cache-Control", "no-store").status(201).json(Map.of(
+                "sessionId", participant.getQuizSession().getId(),
+                "participantToken", participant.getParticipantToken()
         ));
     }
 
     public void createMultiplayerRoom(Context ctx) {
-        QuizSession session = createSession(ctx, true);
+        ContestantQuizSession host = createSession(ctx, true);
+        QuizSession session = host.getQuizSession();
 
-        ContestantQuizSession host =
-                quizService.getHostParticipation(session.getId());
-
-        ctx.status(201).json(Map.of(
+        ctx.header("Cache-Control", "no-store").status(201).json(Map.of(
                 "sessionId", session.getId(),
                 "roomCode", session.getRoomCode(),
                 "participantToken", host.getParticipantToken()
@@ -58,7 +59,7 @@ public class QuizController {
                 quizService.joinMultiplayerRoom(roomCode, username);
         webSocketController.notifyParticipantsUpdated(participation.getQuizSession().getId());
 
-        ctx.status(200).json(Map.of(
+        ctx.header("Cache-Control", "no-store").status(200).json(Map.of(
                 "sessionId", participation.getQuizSession().getId(),
                 "roomCode", participation.getQuizSession().getRoomCode(),
                 "participantToken", participation.getParticipantToken(),
@@ -70,12 +71,12 @@ public class QuizController {
 
         int sessionId = Integer.parseInt(ctx.pathParam("sessionId"));
 
-        Question question = quizService.getCurrentQuestion(sessionId);
+        Question question = quizService.getCurrentQuestion(sessionId, ctx.header(PARTICIPANT_TOKEN_HEADER));
 
         CurrentQuestionDTO response =
                 QuestionMapper.toCurrentQuestionDTO(question);
 
-        ctx.json(response);
+        ctx.header("Cache-Control", "no-store").json(response);
     }
 
     public void submitAnswer(Context ctx) {
@@ -91,19 +92,20 @@ public class QuizController {
 
         QuizAnswerResponseDTO response = quizService.submitAnswer(
                 sessionId,
+                ctx.header(PARTICIPANT_TOKEN_HEADER),
                 request.getAnswerId()
         );
 
-        ctx.json(response);
+        ctx.header("Cache-Control", "no-store").status(200).json(response);
     }
 
     public void getQuizStatus(Context ctx) {
 
         int sessionId = Integer.parseInt(ctx.pathParam("sessionId"));
 
-        QuizStatusDTO status = quizService.getQuizStatus(sessionId);
+        QuizStatusDTO status = quizService.getQuizStatus(sessionId, ctx.header(PARTICIPANT_TOKEN_HEADER));
 
-        ctx.json(status);
+        ctx.header("Cache-Control", "no-store").json(status);
     }
 
     public void getRoomParticipants(Context ctx) {
@@ -111,12 +113,12 @@ public class QuizController {
         int sessionId = Integer.parseInt(ctx.pathParam("sessionId"));
 
         List<String> participants =
-                quizService.getRoomParticipants(sessionId);
+                quizService.getRoomParticipants(sessionId, ctx.header(PARTICIPANT_TOKEN_HEADER));
 
-        ctx.json(participants);
+        ctx.header("Cache-Control", "no-store").json(participants);
     }
 
-    private QuizSession createSession(Context ctx, boolean multiplayer) {
+    private ContestantQuizSession createSession(Context ctx, boolean multiplayer) {
         StartQuizRequestDTO request = ctx.bodyAsClass(StartQuizRequestDTO.class);
         String username = request.getUsername();
         int count = request.getNumberOfQuestions();

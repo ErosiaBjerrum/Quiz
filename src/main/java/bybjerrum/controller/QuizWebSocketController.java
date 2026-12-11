@@ -7,11 +7,13 @@ import bybjerrum.entity.QuizSession;
 import bybjerrum.mapper.QuestionMapper;
 import bybjerrum.service.QuizService;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.javalin.http.HttpResponseException;
 import io.javalin.websocket.WsConfig;
 import io.javalin.websocket.WsContext;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import lombok.RequiredArgsConstructor;
 
+import java.time.Duration;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -23,163 +25,161 @@ import java.util.concurrent.TimeUnit;
 @RequiredArgsConstructor
 public class QuizWebSocketController {
 
-    // Keeps track of WebSocket connections for each quiz room.
-    // ConcurrentHashMap allows multiple players to connect at the same time.
-    private final Map<String, Set<WsContext>> rooms =
-            new ConcurrentHashMap<>();
+    private static final String ROOM_CONNECTION = "quizRoomConnection";
+    private final Map<Integer, Set<WsContext>> rooms = new ConcurrentHashMap<>();
     private final QuizService quizService;
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final ScheduledExecutorService timer =
             Executors.newSingleThreadScheduledExecutor();
-    private final Map<String, ScheduledFuture<?>> questionTimers = new ConcurrentHashMap<>();
+    private final Map<Integer, ScheduledFuture<?>> questionTimers = new ConcurrentHashMap<>();
 
-public void register(WsConfig ws) {
+    private record RoomConnection(int sessionId, String participantToken) {}
 
-        ws.onConnect(ctx -> {
-            ctx.session.setIdleTimeout(java.time.Duration.ofMinutes(30));
-            String sessionId = ctx.pathParam("sessionId");
-
-            rooms.computeIfAbsent(
-                    sessionId,
-                    id -> ConcurrentHashMap.newKeySet()
-            ).add(ctx);
-
-            ctx.send("Connected to quiz " + sessionId);
-        });
+    public void register(WsConfig ws) {
+        ws.onConnect(ctx -> ctx.session.setIdleTimeout(Duration.ofSeconds(5)));
 
         ws.onMessage(ctx -> {
-            String sessionId = ctx.pathParam("sessionId");
+            RoomConnection member = ctx.attribute(ROOM_CONNECTION);
+            if (member == null) {
+                authenticate(ctx, ctx.message());
+                return;
+            }
+
+            int sessionId = member.sessionId();
             Set<WsContext> connections = rooms.get(sessionId);
             // The final answer, timer and host commands share the same room state.
             synchronized (connections) {
-                String message = ctx.message();
-
-                if (message.startsWith("LEAVE:")) {
-                    leaveQuiz(ctx, sessionId, connections, message.substring("LEAVE:".length()));
-                } else if (message.startsWith("START:")) {
-
-                    String token = message.substring(6);
-
-                    try {
-                        Question question = quizService.startMultiplayerQuiz(
-                                Integer.parseInt(sessionId),
-                                token
-                        );
-
-                        sendQuestion(sessionId, question, 0);
-                    } catch (Exception e) {
-                        ctx.send("ERROR: " + e.getMessage());
-                    }
-
-                } else if (message.startsWith("NEXT:")) {
-
-                    String token = message.substring(5);
-
-                    try {
-                        Question question = quizService.nextMultiplayerQuestion(
-                                Integer.parseInt(sessionId), token
-                        );
-
-                        if (question == null) {
-                            broadcast(sessionId, "QUIZ_FINISHED");
-                        } else {
-                            sendQuestion(
-                                    sessionId,
-                                    question,
-                                    quizService.getQuizSession(Integer.parseInt(sessionId))
-                                            .getCurrentQuestionIndex()
-                            );
-                        }
-
-                    } catch (Exception e) {
-                        ctx.send("ERROR: " + e.getMessage());
-                    }
-
-                } else if (message.startsWith("ANSWER:")) {
-
-                    String[] parts = message.split(":");
-
-                    try {
-                        quizService.submitMultiplayerAnswer(
-                                Integer.parseInt(sessionId),
-                                parts[1],
-                                Long.parseLong(parts[2])
-                        );
-
-                        ctx.send("ANSWER_RECEIVED");
-
-                        if (quizService.haveAllParticipantsAnswered(Integer.parseInt(sessionId))) {
-                            finishAndBroadcastQuestion(sessionId);
-                        }
-
-                    } catch (Exception e) {
-                        ctx.send("ERROR: " + e.getMessage());
-                    }
-
+                if (!connections.contains(ctx)) {
+                    ctx.closeSession(1008, "Room access denied");
+                    return;
                 }
+                handleCommand(ctx, member, connections, ctx.message());
             }
         });
 
         ws.onClose(ctx -> {
-            String sessionId = ctx.pathParam("sessionId");
-
-            Set<WsContext> connections = rooms.get(sessionId);
-
-            if (connections != null) {
-                connections.remove(ctx);
+            RoomConnection member = ctx.attribute(ROOM_CONNECTION);
+            if (member != null) {
+                rooms.get(member.sessionId()).remove(ctx);
             }
         });
     }
 
-    public void notifyParticipantsUpdated(int sessionId) {
-        broadcast(String.valueOf(sessionId), "PARTICIPANTS_UPDATED");
+    private void authenticate(WsContext ctx, String message) {
+        if (!message.startsWith("AUTH:")) {
+            ctx.closeSession(1008, "Room access denied");
+            return;
+        }
+
+        String participantToken = message.substring("AUTH:".length());
+        int sessionId;
+        try {
+            sessionId = Integer.parseInt(ctx.pathParam("sessionId"));
+            // Check membership before creating room state for the connection.
+            quizService.requireRoomParticipant(sessionId, participantToken);
+        } catch (HttpResponseException | NumberFormatException e) {
+            ctx.closeSession(1008, "Room access denied");
+            return;
+        }
+
+        Set<WsContext> connections = rooms.computeIfAbsent(sessionId, id -> ConcurrentHashMap.newKeySet());
+        synchronized (connections) {
+            // Check again under the room lock in case the participant left while waiting.
+            try {
+                quizService.requireRoomParticipant(sessionId, participantToken);
+            } catch (HttpResponseException e) {
+                ctx.closeSession(1008, "Room access denied");
+                return;
+            }
+            ctx.attribute(ROOM_CONNECTION, new RoomConnection(sessionId, participantToken));
+            ctx.session.setIdleTimeout(Duration.ofMinutes(30));
+            ctx.send("READY");
+            connections.add(ctx);
+        }
     }
 
-    private void leaveQuiz(WsContext sender, String sessionId, Set<WsContext> connections, String token)
+    private void handleCommand(WsContext ctx, RoomConnection member, Set<WsContext> connections, String message)
             throws JsonProcessingException {
-        int id;
+        int sessionId = member.sessionId();
+        String participantToken = member.participantToken();
+        try {
+            if (message.equals("LEAVE")) {
+                leaveQuiz(ctx, member, connections);
+            } else if (message.equals("START")) {
+                Question question = quizService.startMultiplayerQuiz(sessionId, participantToken);
+                sendQuestion(sessionId, question, 0);
+            } else if (message.equals("NEXT")) {
+                Question question = quizService.nextMultiplayerQuestion(sessionId, participantToken);
+                if (question == null) {
+                    broadcast(sessionId, "QUIZ_FINISHED");
+                } else {
+                    sendQuestion(sessionId, question, quizService.getQuizSession(sessionId).getCurrentQuestionIndex());
+                }
+            } else if (message.startsWith("ANSWER:")) {
+                long answerId = Long.parseLong(message.substring("ANSWER:".length()));
+                quizService.submitMultiplayerAnswer(sessionId, participantToken, answerId);
+                ctx.send("ANSWER_RECEIVED");
+                if (quizService.haveAllParticipantsAnswered(sessionId)) {
+                    finishAndBroadcastQuestion(sessionId);
+                }
+            } else {
+                ctx.send("ERROR: Unknown command");
+            }
+        } catch (HttpResponseException e) {
+            ctx.send("ERROR: " + e.getMessage());
+        } catch (NumberFormatException e) {
+            ctx.send("ERROR: Invalid answer ID");
+        }
+    }
+
+    public void notifyParticipantsUpdated(int sessionId) {
+        broadcast(sessionId, "PARTICIPANTS_UPDATED");
+    }
+
+    private void leaveQuiz(WsContext sender, RoomConnection member, Set<WsContext> connections)
+            throws JsonProcessingException {
+        int sessionId = member.sessionId();
         QuizService.LeaveOutcome outcome;
         try {
-            id = Integer.parseInt(sessionId);
-            outcome = quizService.leaveMultiplayerQuiz(id, token);
-        } catch (Exception e) {
+            outcome = quizService.leaveMultiplayerQuiz(sessionId, member.participantToken());
+        } catch (HttpResponseException e) {
             sender.send("LEAVE_FAILED");
             return;
         }
 
-        connections.removeIf(connection -> connection.session.equals(sender.session));
+        connections.removeIf(connection -> member.equals(connection.attribute(ROOM_CONNECTION)));
         sender.send("QUIZ_LEFT");
         if (outcome == QuizService.LeaveOutcome.HOST_LEFT) {
             cancelQuestionTimer(sessionId);
             broadcast(sessionId, "HOST_LEFT");
         } else if (outcome == QuizService.LeaveOutcome.PARTICIPANT_LEFT) {
-            notifyParticipantsUpdated(id);
-            if (quizService.getQuizSession(id).getPhase() == QuizPhase.QUESTION
-                    && quizService.haveAllParticipantsAnswered(id)) {
+            notifyParticipantsUpdated(sessionId);
+            if (quizService.getQuizSession(sessionId).getPhase() == QuizPhase.QUESTION
+                    && quizService.haveAllParticipantsAnswered(sessionId)) {
                 finishAndBroadcastQuestion(sessionId);
             }
         }
     }
 
-    private void broadcast(String sessionId, String message) {
+    private void broadcast(int sessionId, String message) {
         Set<WsContext> connections = rooms.get(sessionId);
 
         if (connections != null) {
-            for (WsContext connection : connections) {
-                connection.send(message);
+            synchronized (connections) {
+                for (WsContext connection : connections) {
+                    connection.send(message);
+                }
             }
         }
     }
 
     // Ends a question after 30 seconds, but only if the quiz
     // is still on the same question.
-    private void startQuestionTimer(String sessionId, int questionIndex) {
+    private void startQuestionTimer(int sessionId, int questionIndex) {
         questionTimers.put(sessionId, timer.schedule(() -> {
             synchronized (rooms.get(sessionId)) {
                 try {
-                    int id = Integer.parseInt(sessionId);
-
-                    QuizSession session = quizService.getQuizSession(id);
+                    QuizSession session = quizService.getQuizSession(sessionId);
 
                     if (session.getPhase() == QuizPhase.QUESTION
                             && session.getCurrentQuestionIndex() == questionIndex) {
@@ -193,29 +193,27 @@ public void register(WsConfig ws) {
         }, 30, TimeUnit.SECONDS));
     }
 
-    private void cancelQuestionTimer(String sessionId) {
+    private void cancelQuestionTimer(int sessionId) {
         ScheduledFuture<?> scheduled = questionTimers.remove(sessionId);
         if (scheduled != null) {
             scheduled.cancel(false);
         }
     }
 
-    private void finishAndBroadcastQuestion(String sessionId)
+    private void finishAndBroadcastQuestion(int sessionId)
             throws JsonProcessingException {
 
-        int id = Integer.parseInt(sessionId);
-
-        quizService.finishMultiplayerQuestion(id);
+        quizService.finishMultiplayerQuestion(sessionId);
         cancelQuestionTimer(sessionId);
 
         broadcast(sessionId,
-                "CORRECT_ANSWER:" + quizService.getCorrectAnswer(id));
+                "CORRECT_ANSWER:" + quizService.getCorrectAnswer(sessionId));
 
         broadcast(sessionId, objectMapper.writeValueAsString(
-                quizService.getMultiplayerScores(id)));
+                quizService.getMultiplayerScores(sessionId)));
     }
 
-    private void sendQuestion(String sessionId, Question question, int questionIndex)
+    private void sendQuestion(int sessionId, Question question, int questionIndex)
             throws JsonProcessingException {
 
         CurrentQuestionDTO dto =

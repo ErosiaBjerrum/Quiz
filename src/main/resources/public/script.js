@@ -53,7 +53,10 @@ async function apiRequest(url, options = {}) {
 // Vis fejl på siden
 function showError(error) {
     errorMessage.textContent = error.message;
-    console.error(error);
+}
+
+function quizHeaders() {
+    return { "X-Quiz-Token": participantToken };
 }
 
 async function createMultiplayerRoom() {
@@ -89,7 +92,6 @@ async function createMultiplayerRoom() {
         document.getElementById("start-multiplayer-button").hidden = false;
 
         showScreen(lobbyScreen);
-        await updateParticipantList();
         connectMultiplayerSocket();
 
     } catch (error) {
@@ -122,7 +124,6 @@ async function joinMultiplayerRoom() {
         document.getElementById("join-fields").hidden = true;
         document.getElementById("room-code").parentElement.hidden = false;
         document.getElementById("room-code").textContent = result.roomCode;
-        await updateParticipantList();
         connectMultiplayerSocket();
 
     } catch (error) {
@@ -135,7 +136,8 @@ async function updateParticipantList() {
 
     try {
         const participants = await apiRequest(
-            `/quizzes/rooms/${sessionId}/participants`
+            `/quizzes/rooms/${sessionId}/participants`,
+            { headers: quizHeaders() }
         );
 
         const list = document.getElementById("participant-list");
@@ -174,12 +176,34 @@ function startQuizTimer() {
 }
 
 function connectMultiplayerSocket() {
-    multiplayerSocket = new WebSocket(
-        `ws://${window.location.host}/ws/quiz/${sessionId}`
-    );
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const roomToken = participantToken;
+    const socket = new WebSocket(`${protocol}//${window.location.host}/ws/quiz/${sessionId}`);
+    multiplayerSocket?.close();
+    multiplayerSocket = socket;
+    const startMultiplayerButton = document.getElementById("start-multiplayer-button");
+    startMultiplayerButton.disabled = true;
 
-    multiplayerSocket.onmessage = event => {
-        console.log("Multiplayer:", event.data);
+    socket.onopen = () => {
+        if (socket === multiplayerSocket) socket.send(`AUTH:${roomToken}`);
+    };
+    socket.onclose = () => {
+        if (socket !== multiplayerSocket || !resultScreen.hidden) return;
+        restartQuiz();
+        showError(new Error("Forbindelsen til quizzen er afbrudt."));
+    };
+    socket.onmessage = event => {
+        if (socket !== multiplayerSocket) return;
+        if (event.data === "READY") {
+            startMultiplayerButton.disabled = false;
+            updateParticipantList();
+            return;
+        }
+        if (event.data === "HOST_LEFT") {
+            restartQuiz();
+            showError(new Error("Værten har forladt quizzen."));
+            return;
+        }
         if (event.data === "QUIZ_FINISHED") {
             document.getElementById("final-score").textContent =
                 document.getElementById("score-display").textContent;
@@ -234,7 +258,7 @@ function connectMultiplayerSocket() {
                     const button = document.createElement("button");
                     button.textContent = answer.text;
                     button.addEventListener("click", () => {
-                        multiplayerSocket.send(`ANSWER:${participantToken}:${answer.id}`);
+                        socket.send(`ANSWER:${answer.id}`);
 
                         answerOptions.querySelectorAll("button").forEach(btn => {
                             btn.disabled = true;
@@ -284,6 +308,7 @@ async function startQuiz() {
         });
 
         sessionId = result.sessionId;
+        participantToken = result.participantToken;
         answeredQuestions = 0;
         totalQuestions = numberOfQuestions;
 
@@ -302,7 +327,8 @@ async function startQuiz() {
 async function loadQuestion() {
     try {
         const question = await apiRequest(
-            `${API}/${sessionId}/question`
+            `${API}/${sessionId}/question`,
+            { headers: quizHeaders() }
         );
 
         updateQuestionNumber();
@@ -349,7 +375,7 @@ async function submitAnswer(answerId) {
             `${API}/${sessionId}/answer`,
             {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
+                headers: { "Content-Type": "application/json", ...quizHeaders() },
                 body: JSON.stringify({ answerId })
             }
         );
@@ -404,7 +430,8 @@ async function nextQuestion() {
 async function showResult() {
     try {
         const status = await apiRequest(
-            `${API}/${sessionId}/status`
+            `${API}/${sessionId}/status`,
+            { headers: quizHeaders() }
         );
 
         document.getElementById("final-score").textContent =
@@ -427,6 +454,7 @@ function restartQuiz() {
 
     clearInterval(quizTimerInterval);
     sessionId = null;
+    participantToken = null;
     answeredQuestions = 0;
     totalQuestions = 0;
 
@@ -445,7 +473,7 @@ function updateQuestionNumber() {
 startButton.addEventListener("click", startQuiz);
 nextButton.addEventListener("click", () => {
     if (multiplayerSocket) {
-        multiplayerSocket.send(`NEXT:${participantToken}`);
+        if (multiplayerSocket.readyState === WebSocket.OPEN) multiplayerSocket.send("NEXT");
     } else {
         nextQuestion();
     }
@@ -465,5 +493,5 @@ document.getElementById("confirm-join-button")
     .addEventListener("click", joinMultiplayerRoom);
 document.getElementById("start-multiplayer-button")
     .addEventListener("click", () => {
-        multiplayerSocket.send(`START:${participantToken}`);
+        if (multiplayerSocket?.readyState === WebSocket.OPEN) multiplayerSocket.send("START");
     });

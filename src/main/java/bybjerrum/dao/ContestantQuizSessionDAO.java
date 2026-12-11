@@ -92,7 +92,7 @@ public class ContestantQuizSessionDAO {
     public ContestantQuizSession getByToken(String token) {
         try (EntityManager em = emf.createEntityManager()) {
             return em.createQuery(
-                            "SELECT c FROM ContestantQuizSession c " +
+                            "SELECT c FROM ContestantQuizSession c JOIN FETCH c.quizSession " +
                                     "WHERE c.participantToken = :token",
                             ContestantQuizSession.class
                     )

@@ -102,9 +102,9 @@ The backend runs on port `7070` by default for local development. The production
 | GET | `/questions` | Get stored questions |
 | POST | `/questions/import` | Import questions from OpenTDB (valid JWT and `ADMIN` role required) |
 | POST | `/quizzes` | Start a singleplayer quiz |
-| GET | `/quizzes/{sessionId}/question` | Get the current question |
-| POST | `/quizzes/{sessionId}/answer` | Submit an answer |
-| GET | `/quizzes/{sessionId}/status` | Get score and quiz status |
+| GET | `/quizzes/{sessionId}/question` | Get the current singleplayer question |
+| POST | `/quizzes/{sessionId}/answer` | Submit a singleplayer answer |
+| GET | `/quizzes/{sessionId}/status` | Get singleplayer score and quiz status |
 | POST | `/quizzes/rooms` | Create a multiplayer room |
 | POST | `/quizzes/rooms/join` | Join a multiplayer room |
 | GET | `/quizzes/rooms/{sessionId}/participants` | Get the room's players |
@@ -112,7 +112,9 @@ The backend runs on port `7070` by default for local development. The production
 | POST | `/auth/login` | Log in and receive a JWT |
 | GET | `/auth/me` | Check a JWT and get the user ID |
 
-**WebSocket:** `/ws/quiz/{sessionId}` is used to send quiz questions, scores and game updates to players in multiplayer mode.
+Singleplayer question, answer and status requests and the multiplayer participant list require the `X-Quiz-Token` header. Use the private participation token returned when the player starts or joins a quiz. Room codes let players join the lobby.
+
+On the multiplayer WebSocket at `/ws/quiz/{sessionId}`, send `AUTH:<participantToken>` as the first text message and wait for `READY`. The server binds the connection to that participant before sending room updates. The commands are `START`, `ANSWER:<answerId>`, `NEXT` and `LEAVE`. The host is required for `START` and `NEXT`.
 
 ### Example: Start a quiz
 
@@ -130,13 +132,14 @@ Response: `201 Created`
 
 ```json
 {
-  "sessionId": 1
+  "sessionId": 1,
+  "participantToken": "<participantToken>"
 }
 ```
 
 ### Example: Submit an answer
 
-`POST /quizzes/1/answer`
+`POST /quizzes/1/answer` with `X-Quiz-Token: <participantToken>`
 
 ```json
 {

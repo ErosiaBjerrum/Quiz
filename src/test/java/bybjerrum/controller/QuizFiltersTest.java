@@ -76,12 +76,15 @@ class QuizFiltersTest {
 
     @Test
     void singleplayerRespectsBothFiltersAndScoresAllSelectedQuestions() throws Exception {
-        int sessionId = post("/quizzes", settings("Tester", 10), 201).get("sessionId").asInt();
+        JsonNode quiz = post("/quizzes", settings("Tester", 10), 201);
+        int sessionId = quiz.get("sessionId").asInt();
+        String participantToken = quiz.get("participantToken").asText();
         var ids = new HashSet<Long>();
         int easy = 0;
         int nature = 0;
         for (int i = 0; i < 10; i++) {
-            String body = given().port(app.port()).get("/quizzes/" + sessionId + "/question")
+            String body = given().port(app.port()).header("X-Quiz-Token", participantToken)
+                    .get("/quizzes/" + sessionId + "/question")
                     .then().statusCode(200).extract().asString();
             JsonNode question = JSON.readTree(body);
             assertTrue(ids.add(question.get("id").asLong()));
@@ -90,13 +93,16 @@ class QuizFiltersTest {
             if (text.startsWith("Natur")) nature++;
             int points = pointsFor(question);
             if (points == 1) easy++;
-            JsonNode result = post("/quizzes/" + sessionId + "/answer",
-                    Map.of("answerId", correctAnswerId(question)), 200);
+            String feedback = given().port(app.port()).header("X-Quiz-Token", participantToken)
+                    .contentType(ContentType.JSON).body(Map.of("answerId", correctAnswerId(question)))
+                    .post("/quizzes/" + sessionId + "/answer").then().statusCode(200).extract().asString();
+            JsonNode result = JSON.readTree(feedback);
             assertEquals(points, result.get("pointsEarned").asInt());
         }
         assertEquals(5, easy);
         assertEquals(5, nature);
-        given().port(app.port()).get("/quizzes/" + sessionId + "/status").then().statusCode(200)
+        given().port(app.port()).header("X-Quiz-Token", participantToken)
+                .get("/quizzes/" + sessionId + "/status").then().statusCode(200)
                 .body("finished", equalTo(true)).body("score", equalTo(30));
     }
 
@@ -112,10 +118,10 @@ class QuizFiltersTest {
         BlockingQueue<String> messages = new LinkedBlockingQueue<>();
         URI uri = URI.create("ws://localhost:" + app.port() + "/ws/quiz/" + sessionId);
         try (HttpClient client = HttpClient.newHttpClient()) {
-            WebSocket hostSocket = connect(client, uri, messages);
-            WebSocket guestSocket = connect(client, uri, new LinkedBlockingQueue<>());
+            WebSocket hostSocket = connect(client, uri, messages, hostToken);
+            WebSocket guestSocket = connect(client, uri, new LinkedBlockingQueue<>(), guest.get("participantToken").asText());
             try {
-                hostSocket.sendText("START:" + hostToken, true).get(5, TimeUnit.SECONDS);
+                hostSocket.sendText("START", true).get(5, TimeUnit.SECONDS);
                 var questions = new HashSet<Long>();
                 int total = 0;
                 for (int round = 0; round < 5; round++) {
@@ -126,13 +132,13 @@ class QuizFiltersTest {
                     total += pointsFor(question);
                     long answerId = correctAnswerId(question);
                     CompletableFuture.allOf(
-                            hostSocket.sendText("ANSWER:" + hostToken + ":" + answerId, true),
-                            guestSocket.sendText("ANSWER:" + guest.get("participantToken").asText() + ":" + answerId, true)
+                            hostSocket.sendText("ANSWER:" + answerId, true),
+                            guestSocket.sendText("ANSWER:" + answerId, true)
                     ).get(5, TimeUnit.SECONDS);
                     JsonNode scores = nextJson(messages);
                     assertEquals(total, scores.get("Vært").asInt());
                     assertEquals(total, scores.get("Gæst").asInt());
-                    hostSocket.sendText("NEXT:" + hostToken, true).get(5, TimeUnit.SECONDS);
+                    hostSocket.sendText("NEXT", true).get(5, TimeUnit.SECONDS);
                 }
                 assertEquals("QUIZ_FINISHED", messages.poll(5, TimeUnit.SECONDS));
             } finally {
@@ -142,8 +148,9 @@ class QuizFiltersTest {
         }
     }
 
-    private WebSocket connect(HttpClient client, URI uri, BlockingQueue<String> messages) throws Exception {
-        return client.newWebSocketBuilder().buildAsync(uri, new WebSocket.Listener() {
+    private WebSocket connect(HttpClient client, URI uri, BlockingQueue<String> messages, String participantToken)
+            throws Exception {
+        WebSocket socket = client.newWebSocketBuilder().buildAsync(uri, new WebSocket.Listener() {
             private final StringBuilder frame = new StringBuilder();
 
             @Override
@@ -157,6 +164,9 @@ class QuizFiltersTest {
                 return null;
             }
         }).get(5, TimeUnit.SECONDS);
+        socket.sendText("AUTH:" + participantToken, true).get(5, TimeUnit.SECONDS);
+        assertEquals("READY", messages.poll(5, TimeUnit.SECONDS));
+        return socket;
     }
 
     @Test

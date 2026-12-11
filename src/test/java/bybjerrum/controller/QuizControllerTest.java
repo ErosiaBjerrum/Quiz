@@ -10,6 +10,7 @@ import bybjerrum.provider.QuestionProvider;
 import bybjerrum.security.TokenService;
 import io.javalin.Javalin;
 import io.restassured.http.ContentType;
+import io.restassured.specification.RequestSpecification;
 import jakarta.persistence.EntityManagerFactory;
 import org.junit.jupiter.api.*;
 
@@ -22,6 +23,13 @@ import static org.hamcrest.Matchers.*;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 class QuizControllerTest {
+
+    private static final String TOKEN_HEADER = "X-Quiz-Token";
+    private record QuizAccess(int sessionId, String participantToken) {
+        String path(String action) {
+            return "/quizzes/" + sessionId + "/" + action;
+        }
+    }
 
     private Javalin app;
 
@@ -94,18 +102,19 @@ class QuizControllerTest {
                 .post("/quizzes")
                 .then()
                 .statusCode(201)
-                .body("sessionId", greaterThan(0));
+                .header("Cache-Control", equalTo("no-store"))
+                .body("sessionId", greaterThan(0))
+                .body("participantToken", not(emptyOrNullString()));
     }
 
     @Test
     void testGetCurrentQuestionEndpoint() {
 
-        int sessionId = startQuiz();
+        QuizAccess quiz = startQuiz("/quizzes");
 
-        given()
-                .port(app.port())
+        quizRequest(quiz)
                 .when()
-                .get("/quizzes/" + sessionId + "/question")
+                .get(quiz.path("question"))
                 .then()
 
                 .statusCode(200)
@@ -115,6 +124,7 @@ class QuizControllerTest {
 
                 .body("answers.size()", equalTo(4))
 
+                .body("participantToken", nullValue())
                 .body("answers[0].correct", nullValue())
                 .body("answers[0].isCorrect", nullValue());
     }
@@ -122,12 +132,11 @@ class QuizControllerTest {
     @Test
     void testAnswerFeedbackEndpoint() {
 
-        int sessionId = startQuiz();
+        QuizAccess quiz = startQuiz("/quizzes");
 
-        var question = given()
-                .port(app.port())
+        var question = quizRequest(quiz)
                 .when()
-                .get("/quizzes/" + sessionId + "/question")
+                .get(quiz.path("question"))
                 .then()
                 .statusCode(200)
                 .extract()
@@ -138,14 +147,15 @@ class QuizControllerTest {
                 "answers.id", Long.class
         ).stream().findFirst().orElseThrow();
 
-        var response = given()
-                .port(app.port())
+        var response = quizRequest(quiz)
+                .header("Origin", "http://localhost:" + app.port())
                 .contentType(ContentType.JSON)
                 .body(Map.of("answerId", answerId))
                 .when()
-                .post("/quizzes/" + sessionId + "/answer")
+                .post(quiz.path("answer"))
                 .then()
                 .statusCode(200)
+                .header("Access-Control-Allow-Origin", nullValue())
                 .body("correctAnswer", equalTo("Korrekt"))
                 .extract()
                 .jsonPath();
@@ -161,34 +171,31 @@ class QuizControllerTest {
     @Test
     void testCompleteQuizThroughRestApi() {
 
-        int sessionId = startQuiz();
+        QuizAccess quiz = startQuiz("/quizzes");
 
         for (int i = 0; i < 5; i++) {
 
-            Long answerId = given()
-                    .port(app.port())
+            Long answerId = quizRequest(quiz)
                     .when()
-                    .get("/quizzes/" + sessionId + "/question")
+                    .get(quiz.path("question"))
                     .then()
                     .statusCode(200)
                     .extract()
                     .jsonPath()
                     .getLong("answers[0].id");
 
-            given()
-                    .port(app.port())
+            quizRequest(quiz)
                     .contentType(ContentType.JSON)
                     .body(Map.of("answerId", answerId))
                     .when()
-                    .post("/quizzes/" + sessionId + "/answer")
+                    .post(quiz.path("answer"))
                     .then()
                     .statusCode(200);
         }
 
-        given()
-                .port(app.port())
+        quizRequest(quiz)
                 .when()
-                .get("/quizzes/" + sessionId + "/status")
+                .get(quiz.path("status"))
                 .then()
                 .statusCode(200)
                 .body("answeredQuestions", equalTo(5))
@@ -233,30 +240,82 @@ class QuizControllerTest {
     @Test
     void testInvalidAnswerId() {
 
-        int sessionId = startQuiz();
+        QuizAccess quiz = startQuiz("/quizzes");
 
-        given()
-                .port(app.port())
+        quizRequest(quiz)
                 .contentType(ContentType.JSON)
                 .body(Map.of("answerId", -1))
                 .when()
-                .post("/quizzes/" + sessionId + "/answer")
+                .post(quiz.path("answer"))
                 .then()
                 .statusCode(400)
                 .body("msg", equalTo("Invalid answer ID"));
 
-        given()
-                .port(app.port())
+        quizRequest(quiz)
                 .when()
-                .get("/quizzes/" + sessionId + "/status")
+                .get(quiz.path("status"))
                 .then()
                 .statusCode(200)
                 .body("answeredQuestions", equalTo(0))
                 .body("score", equalTo(0));
     }
 
-    private int startQuiz() {
-        return given()
+    @Test
+    void singleplayerDeniesMissingInvalidAndForeignTokensWithoutChangingTheGame() {
+        QuizAccess quiz = startQuiz("/quizzes");
+        QuizAccess otherQuiz = startQuiz("/quizzes");
+        var originalQuestion = quizRequest(quiz).get(quiz.path("question"))
+                .then().statusCode(200).extract().jsonPath();
+        long correctAnswer = originalQuestion.getLong("answers.find { it.text == 'Korrekt' }.id");
+
+        for (String token : new String[]{null, "invalid-participant", otherQuiz.participantToken()}) {
+            requestWithToken(token).get(quiz.path("question")).then().statusCode(403);
+            requestWithToken(token).get(quiz.path("status")).then().statusCode(403);
+            requestWithToken(token).contentType(ContentType.JSON)
+                    .body(Map.of("answerId", correctAnswer)).post(quiz.path("answer")).then().statusCode(403);
+        }
+
+        quizRequest(quiz).get(quiz.path("question")).then().statusCode(200)
+                .body("id", equalTo(originalQuestion.getInt("id")));
+        quizRequest(quiz).get(quiz.path("status")).then().statusCode(200)
+                .body("answeredQuestions", equalTo(0)).body("score", equalTo(0)).body("finished", equalTo(false));
+        quizRequest(quiz).contentType(ContentType.JSON)
+                .body(Map.of("answerId", correctAnswer)).post(quiz.path("answer")).then().statusCode(200)
+                .body("totalScore", equalTo(2));
+    }
+
+    @Test
+    void onlyMembersCanReadTheRoomListAndSingleplayerRoutesRejectRoomTokens() {
+        QuizAccess room = startQuiz("/quizzes/rooms");
+        QuizAccess otherRoom = startQuiz("/quizzes/rooms");
+        QuizAccess singleplayer = startQuiz("/quizzes");
+        String participants = "/quizzes/rooms/" + room.sessionId() + "/participants";
+
+        for (String token : new String[]{null, "invalid-participant", otherRoom.participantToken()}) {
+            requestWithToken(token).get(participants).then().statusCode(403);
+        }
+
+        quizRequest(room).get(participants).then().statusCode(200)
+                .header("Cache-Control", equalTo("no-store")).body("", contains("Testspiller"));
+        quizRequest(singleplayer).get("/quizzes/rooms/" + singleplayer.sessionId() + "/participants")
+                .then().statusCode(404);
+        quizRequest(room).get(room.path("question")).then().statusCode(404);
+        quizRequest(room).get(room.path("status")).then().statusCode(404);
+        quizRequest(room).contentType(ContentType.JSON).body(Map.of("answerId", 1))
+                .post(room.path("answer")).then().statusCode(404);
+    }
+
+    private RequestSpecification quizRequest(QuizAccess quiz) {
+        return requestWithToken(quiz.participantToken());
+    }
+
+    private RequestSpecification requestWithToken(String token) {
+        RequestSpecification request = given().port(app.port());
+        return token == null ? request : request.header(TOKEN_HEADER, token);
+    }
+
+    private QuizAccess startQuiz(String path) {
+        var response = given()
                 .port(app.port())
                 .contentType(ContentType.JSON)
                 .body(Map.of(
@@ -265,11 +324,12 @@ class QuizControllerTest {
                         "difficulty", "EASY"
                 ))
                 .when()
-                .post("/quizzes")
+                .post(path)
                 .then()
                 .statusCode(201)
                 .extract()
-                .path("sessionId");
+                .jsonPath();
+        return new QuizAccess(response.getInt("sessionId"), response.getString("participantToken"));
     }
 
 }

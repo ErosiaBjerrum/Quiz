@@ -39,5 +39,5 @@ Content-Type: application/json
 
 {
   "amount": 20,
-  "difficulty": "EASY"
+  "difficulties": ["EASY"]
 }

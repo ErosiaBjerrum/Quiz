@@ -32,17 +32,6 @@ public class QuizService {
     private static final int MAX_PLAYERS = 10;
     private static final int MIN_PLAYERS = 2;
 
-    public ContestantQuizSession startQuiz(
-            String username,
-            int numberOfQuestions,
-            Difficulty difficulty,
-            Category category) {
-
-        validateSettings(username, numberOfQuestions);
-        List<Question> questions = questionDAO.getRandomQuestions(numberOfQuestions, difficulty, category);
-        return saveSession(username, numberOfQuestions, difficulty, category, questions);
-    }
-
     public ContestantQuizSession startQuizWithFilters(String username, int numberOfQuestions,
                                            List<Difficulty> difficulties, List<Category> categories) {
         validateSettings(username, numberOfQuestions);
@@ -220,15 +209,6 @@ public class QuizService {
                 session.isFinished(),
                 maxScore
         );
-    }
-
-    public ContestantQuizSession createMultiplayerRoom(
-            String username,
-            int numberOfQuestions,
-            Difficulty difficulty,
-            Category category, ScoringMode scoringMode) {
-
-        return openRoom(startQuiz(validateMultiplayerName(username), numberOfQuestions, difficulty, category), scoringMode);
     }
 
     public ContestantQuizSession createMultiplayerRoomWithFilters(String username, int numberOfQuestions,

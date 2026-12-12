@@ -85,8 +85,8 @@ class QuizServiceTest {
     @Test
     void testStartQuiz() {
 
-        ContestantQuizSession participation = quizService.startQuiz(
-                "Testspiller", 5, Difficulty.EASY, null);
+        ContestantQuizSession participation = quizService.startQuizWithFilters(
+                "Testspiller", 5, List.of(Difficulty.EASY), List.of());
         QuizSession session = participation.getQuizSession();
 
         assertEquals(5, session.getQuestions().size());
@@ -104,8 +104,8 @@ class QuizServiceTest {
     @Test
     void testSubmitCorrectAnswer() {
 
-        ContestantQuizSession player = quizService.startQuiz(
-                "Testspiller", 5, Difficulty.EASY, null);
+        ContestantQuizSession player = quizService.startQuizWithFilters(
+                "Testspiller", 5, List.of(Difficulty.EASY), List.of());
 
         QuizSession session = player.getQuizSession();
         String participantToken = player.getParticipantToken();
@@ -147,7 +147,7 @@ class QuizServiceTest {
     }
 
     private void assertSingleplayerAnswerRace(boolean sameAnswer) throws Exception {
-        ContestantQuizSession player = quizService.startQuiz("Testspiller", 5, Difficulty.EASY, null);
+        ContestantQuizSession player = quizService.startQuizWithFilters("Testspiller", 5, List.of(Difficulty.EASY), List.of());
         QuizSession session = player.getQuizSession();
         int sessionId = session.getId();
         String participantToken = player.getParticipantToken();
@@ -207,8 +207,8 @@ class QuizServiceTest {
     @Test
     void testQuizFinishesAfterLastQuestion() {
 
-        ContestantQuizSession player = quizService.startQuiz(
-                "Testspiller", 5, Difficulty.EASY, null);
+        ContestantQuizSession player = quizService.startQuizWithFilters(
+                "Testspiller", 5, List.of(Difficulty.EASY), List.of());
         QuizSession session = player.getQuizSession();
         String participantToken = player.getParticipantToken();
 
@@ -241,7 +241,7 @@ class QuizServiceTest {
     @Test
     void testCreateAndJoinMultiplayerRoom() {
 
-        ContestantQuizSession host = quizService.createMultiplayerRoom("Host", 5, Difficulty.EASY, null, null);
+        ContestantQuizSession host = quizService.createMultiplayerRoomWithFilters("Host", 5, List.of(Difficulty.EASY), List.of(), null);
         QuizSession session = host.getQuizSession();
 
         assertNotNull(session.getRoomCode());
@@ -260,8 +260,8 @@ class QuizServiceTest {
     @Test
     void testMultiplayerScoring() {
 
-        ContestantQuizSession host = quizService.createMultiplayerRoom(
-                "Host", 5, Difficulty.EASY, null, ScoringMode.CLASSIC);
+        ContestantQuizSession host = quizService.createMultiplayerRoomWithFilters(
+                "Host", 5, List.of(Difficulty.EASY), List.of(), ScoringMode.CLASSIC);
         QuizSession session = host.getQuizSession();
 
         ContestantQuizSession player = joinPlayer(session);
@@ -295,8 +295,8 @@ class QuizServiceTest {
     @Test
     void testConcurrentMultiplayerAnswers() throws Exception {
 
-        ContestantQuizSession host = quizService.createMultiplayerRoom(
-                "Host", 5, Difficulty.EASY, null, ScoringMode.SPEED_BONUS);
+        ContestantQuizSession host = quizService.createMultiplayerRoomWithFilters(
+                "Host", 5, List.of(Difficulty.EASY), List.of(), ScoringMode.SPEED_BONUS);
         QuizSession session = host.getQuizSession();
 
         ContestantQuizSession player = joinPlayer(session);

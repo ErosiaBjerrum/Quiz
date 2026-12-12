@@ -15,8 +15,6 @@ public class StartQuizRequestDTO {
 
     private String username;
     private int numberOfQuestions;
-    private Difficulty difficulty;
-    private Long categoryId;
     private List<Difficulty> difficulties;
     private List<Long> categoryIds;
     private ScoringMode scoringMode;

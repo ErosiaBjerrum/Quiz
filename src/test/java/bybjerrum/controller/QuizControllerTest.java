@@ -86,12 +86,24 @@ class QuizControllerTest {
     }
 
     @Test
+    void categoryApiIsAvailableWithoutTheEmbeddedBrowserClient() {
+        given().port(app.port()).header("Origin", "http://localhost:5173")
+                .get("/categories").then().statusCode(200)
+                .header("Access-Control-Allow-Origin", "http://localhost:5173")
+                .body("name", hasItem("Geografi"));
+
+        for (String path : List.of("/", "/index.html", "/style.css", "/script.js")) {
+            given().port(app.port()).get(path).then().statusCode(404);
+        }
+    }
+
+    @Test
     void testStartQuizEndpoint() {
 
         Map<String, Object> request = Map.of(
                 "username", "Testspiller",
                 "numberOfQuestions", 5,
-                "difficulty", "EASY"
+                "difficulties", List.of("EASY")
         );
 
         given()
@@ -212,7 +224,7 @@ class QuizControllerTest {
                 .body(Map.of(
                         "username", "",
                         "numberOfQuestions", 5,
-                        "difficulty", "EASY"
+                        "difficulties", List.of("EASY")
                 ))
                 .when()
                 .post("/quizzes")
@@ -226,7 +238,7 @@ class QuizControllerTest {
                 .body(Map.of(
                         "username", "Testspiller",
                         "numberOfQuestions", -5,
-                        "difficulty", "EASY"
+                        "difficulties", List.of("EASY")
                 ))
                 .when()
                 .post("/quizzes")
@@ -321,7 +333,7 @@ class QuizControllerTest {
                 .body(Map.of(
                         "username", "Testspiller",
                         "numberOfQuestions", 5,
-                        "difficulty", "EASY"
+                        "difficulties", List.of("EASY")
                 ))
                 .when()
                 .post(path)

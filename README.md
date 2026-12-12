@@ -4,13 +4,13 @@
 
 This project is a quiz application with a Java backend. Players can answer questions in singleplayer mode or join a multiplayer room and play together.
 
-The core backend is implemented and deployed. The next phase focuses on building a responsive React frontend. The goal is a maintainable application that demonstrates sound software engineering and security practices without unnecessary complexity.
+The Java backend provides the REST API and WebSocket endpoint for the responsive React frontend. The goal is a maintainable application that demonstrates sound software engineering and security practices without unnecessary complexity.
 
 ## Links
 
 - **Source code:** https://github.com/ErosiaBjerrum/Quiz
 - **Deployed backend API:** https://quiz.bybjerrum.dk
-- **React frontend:** Not yet available
+- **React frontend:** The separate `quiz-frontend` repository
 - **Portfolio website:** Not yet available
 
 ## Architecture
@@ -28,7 +28,7 @@ The backend uses a layered structure:
 
 The project uses Java, Maven, Javalin, JPA/Hibernate, PostgreSQL, Jackson, JWT and WebSockets. Tests use JUnit 5, Rest Assured and Testcontainers.
 
-There is also a small HTML, CSS and JavaScript frontend used for visual testing. A React frontend is planned.
+React is the application's browser interface. It runs separately from the Java API.
 
 ### Architecture Diagram
 
@@ -101,6 +101,7 @@ The backend runs on port `7070` by default for local development. The production
 |---|---|---|
 | GET | `/questions` | Get stored questions |
 | POST | `/questions/import` | Import questions from OpenTDB (valid JWT and `ADMIN` role required) |
+| GET | `/categories` | List the categories available for quiz setup |
 | POST | `/quizzes` | Start a singleplayer quiz |
 | GET | `/quizzes/{sessionId}/question` | Get the current singleplayer question |
 | POST | `/quizzes/{sessionId}/answer` | Submit a singleplayer answer |
@@ -118,13 +119,16 @@ On the multiplayer WebSocket at `/ws/quiz/{sessionId}`, send `AUTH:<participantT
 
 ### Example: Start a quiz
 
+`POST /quizzes` and `POST /quizzes/rooms` accept `difficulties` and `categoryIds` as arrays. Supply at least one array and select at least one value in every supplied array. An omitted or null array leaves that dimension unfiltered. The old `difficulty` and `categoryId` fields return HTTP 400. React sends both arrays. Find valid category IDs with `GET /categories`. The server balances the selection across the matching categories and difficulty levels.
+
 `POST /quizzes`
 
 ```json
 {
   "username": "Player1",
   "numberOfQuestions": 5,
-  "difficulty": "EASY"
+  "difficulties": ["EASY", "MEDIUM"],
+  "categoryIds": [1]
 }
 ```
 
@@ -195,7 +199,9 @@ The `.env` file is excluded from version control and must be created separately 
 
 ### Start the backend
 
-Run the `Main` class. Javalin starts on port `7070`.
+Run the shared `Main` configuration in IntelliJ. Javalin starts on port `7070`. In the separate `quiz-frontend` project, run `npm ci` when installing dependencies and `npm run dev` to open BornQuiz on port `5173`.
+
+To check the local API and database connection, request `http://localhost:7070/categories`. The API returns HTTP 404 at its root path.
 
 When starting with an empty database, questions must be imported before a quiz can be played:
 
@@ -226,7 +232,7 @@ The backend currently has 25 automated tests, all passing at the time of the sec
 
 The backend is deployed on a DigitalOcean server using Docker Compose. Caddy serves the public HTTPS endpoint and forwards API traffic to the Javalin container. PostgreSQL and the backend container are not directly exposed through published host ports.
 
-GitHub Actions builds and publishes the backend Docker image to Docker Hub. Watchtower checks for updated images every five minutes and recreates the backend container when a new image is available. The React frontend deployment is planned for the next phase.
+GitHub Actions builds and publishes the backend Docker image to Docker Hub. Watchtower checks for updated images every five minutes and recreates the backend container when a new image is available. The `quiz-frontend` repository builds and deploys the React site through its own workflow.
 
 The backend supports production database configuration through the following environment variables:
 

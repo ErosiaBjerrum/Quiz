@@ -70,40 +70,4 @@ public class QuestionDAO {
         }
     }
 
-     // Fetches random questions from the database.
-     // Difficulty and category are optional filters.
-    public List<Question> getRandomQuestions(
-            int amount, Difficulty difficulty, Category category) {
-
-        try (EntityManager em = emf.createEntityManager()) {
-
-            String jpql = "SELECT q FROM Question q WHERE 1=1";
-
-            if (difficulty != null) {
-                jpql += " AND q.difficulty = :difficulty";
-            }
-
-            if (category != null) {
-                jpql += " AND q.category = :category";
-            }
-
-            jpql += " ORDER BY FUNCTION('RANDOM')";
-
-            TypedQuery<Question> query =
-                    em.createQuery(jpql, Question.class);
-
-            if (difficulty != null) {
-                query.setParameter("difficulty", difficulty);
-            }
-
-            if (category != null) {
-                query.setParameter("category", category);
-            }
-
-            query.setMaxResults(amount);
-
-            return query.getResultList();
-        }
-    }
-
 }

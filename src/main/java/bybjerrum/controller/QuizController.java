@@ -111,30 +111,32 @@ public class QuizController {
     }
 
     private ContestantQuizSession createSession(Context ctx, boolean multiplayer) {
-        StartQuizRequestDTO request = ctx.bodyAsClass(StartQuizRequestDTO.class);
+        StartQuizRequestDTO request;
+        try {
+            request = ctx.bodyAsClass(StartQuizRequestDTO.class);
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Invalid quiz settings", e);
+        }
         String username = request.getUsername();
         int count = request.getNumberOfQuestions();
-        List<Difficulty> difficulties = readFilter(request.getDifficulties(), request.getDifficulty(), "difficulties");
-        List<Long> categoryIds = readFilter(request.getCategoryIds(), request.getCategoryId(), "categoryIds");
+        if (request.getDifficulties() == null && request.getCategoryIds() == null) {
+            throw new BadRequestResponse("At least one filter list is required");
+        }
+        List<Difficulty> difficulties = readFilter(request.getDifficulties(), "difficulties");
+        List<Long> categoryIds = readFilter(request.getCategoryIds(), "categoryIds");
         List<Category> categories = categoryIds.isEmpty() ? List.of() : categoryDAO.getByIds(categoryIds);
         if (categories.size() != categoryIds.size()) {
             throw new BadRequestResponse("Invalid category ID");
         }
 
-        if (request.getDifficulties() == null && request.getCategoryIds() == null) {
-            Category category = categories.isEmpty() ? null : categories.getFirst();
-            return multiplayer
-                    ? quizService.createMultiplayerRoom(username, count, request.getDifficulty(), category, request.getScoringMode())
-                    : quizService.startQuiz(username, count, request.getDifficulty(), category);
-        }
         return multiplayer
                 ? quizService.createMultiplayerRoomWithFilters(username, count, difficulties, categories, request.getScoringMode())
                 : quizService.startQuizWithFilters(username, count, difficulties, categories);
     }
 
-    private <T> List<T> readFilter(List<T> values, T legacyValue, String field) {
-        if (values == null) return legacyValue == null ? List.of() : List.of(legacyValue);
-        if (legacyValue != null || values.isEmpty() || values.stream().anyMatch(Objects::isNull)) {
+    private <T> List<T> readFilter(List<T> values, String field) {
+        if (values == null) return List.of();
+        if (values.isEmpty() || values.stream().anyMatch(Objects::isNull)) {
             throw new BadRequestResponse("Invalid " + field);
         }
         return values.stream().distinct().toList();

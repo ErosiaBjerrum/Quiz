@@ -82,7 +82,7 @@ class QuizWebSocketControllerTest {
             String guestToken = join(http, room.get("roomCode").asText(), "Gæst");
             String otherRoomToken = createRoom(http).get("participantToken").asText();
             String singleplayerToken = post(http, "/quizzes", Map.of(
-                    "username", "Solospiller", "numberOfQuestions", 5, "difficulty", "EASY"), 201)
+                    "username", "Solospiller", "numberOfQuestions", 5, "difficulties", List.of("EASY")), 201)
                     .get("participantToken").asText();
 
             try (QuizSocket host = new QuizSocket(http, sessionId);
@@ -220,7 +220,7 @@ class QuizWebSocketControllerTest {
     void multiplayerNamesAreTrimmedValidatedAndUniqueAcrossCreationAndJoining() throws Exception {
         try (HttpClient http = HttpClient.newHttpClient()) {
             JsonNode room = post(http, "/quizzes/rooms", Map.of(
-                    "username", "  Søren Åse  ", "numberOfQuestions", 5, "difficulty", "EASY"), 201);
+                    "username", "  Søren Åse  ", "numberOfQuestions", 5, "difficulties", List.of("EASY")), 201);
             int sessionId = room.get("sessionId").asInt();
             String roomCode = room.get("roomCode").asText();
             String hostToken = room.get("participantToken").asText();
@@ -467,7 +467,7 @@ class QuizWebSocketControllerTest {
     void hostOpensTheSharedLeaderboardAndAllRemainingPlayersReceiveTheFinalScores() throws Exception {
         try (HttpClient http = HttpClient.newHttpClient()) {
             JsonNode room = post(http, "/quizzes/rooms", Map.of(
-                    "username", "Vært", "numberOfQuestions", 10, "difficulty", "EASY"), 201);
+                    "username", "Vært", "numberOfQuestions", 10, "difficulties", List.of("EASY")), 201);
             int sessionId = room.get("sessionId").asInt();
             String roomCode = room.get("roomCode").asText();
             String guestToken = join(http, roomCode, "Gæst");
@@ -559,7 +559,7 @@ class QuizWebSocketControllerTest {
 
     private JsonNode createRoom(HttpClient client) throws Exception {
         return post(client, "/quizzes/rooms", Map.of(
-                "username", "Vært", "numberOfQuestions", 5, "difficulty", "EASY"), 201);
+                "username", "Vært", "numberOfQuestions", 5, "difficulties", List.of("EASY")), 201);
     }
 
     private String join(HttpClient client, String roomCode, String name) throws Exception {

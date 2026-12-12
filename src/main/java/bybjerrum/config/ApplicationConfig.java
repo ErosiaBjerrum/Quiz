@@ -26,7 +26,6 @@ import io.javalin.http.ForbiddenResponse;
 import com.auth0.jwt.exceptions.JWTVerificationException;
 import io.javalin.Javalin;
 import io.javalin.http.UnauthorizedResponse;
-import io.javalin.http.staticfiles.Location;
 import jakarta.persistence.EntityManagerFactory;
 
 import java.util.Map;
@@ -112,8 +111,6 @@ public class ApplicationConfig {
             config.router.apiBuilder(
                     SecurityRoutes.getRoutes(securityController)
             );
-
-            config.staticFiles.add("/public", Location.CLASSPATH);
         });
 
         app.exception(IllegalArgumentException.class, (e, ctx) -> {

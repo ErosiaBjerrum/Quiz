@@ -21,6 +21,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -205,6 +206,23 @@ class QuizFiltersTest {
                 .post("/quizzes/rooms").then().statusCode(400);
         assertEquals("Not enough questions available", post("/quizzes", settings("Tester", 15), 400)
                 .get("msg").asText());
+    }
+
+    @Test
+    void rejectsLegacyFieldsAndRequiresAtLeastOneFilterList() {
+        for (String route : List.of("/quizzes", "/quizzes/rooms")) {
+            for (Map<String, Object> filters : List.<Map<String, Object>>of(
+                    Map.of("difficulty", "VERY_EASY", "categoryId", firstCategory),
+                    Map.of("difficulties", List.of("VERY_EASY", "VERY_HARD"), "difficulty", "VERY_EASY"),
+                    Map.of("categoryIds", List.of(firstCategory, secondCategory), "categoryId", firstCategory),
+                    Map.of())) {
+                var request = new HashMap<>(filters);
+                request.put("username", "Tester");
+                request.put("numberOfQuestions", 5);
+                given().port(app.port()).contentType(ContentType.JSON)
+                        .body(request).post(route).then().statusCode(400);
+            }
+        }
     }
 
     private Map<String, Object> settings(String username, int count) {

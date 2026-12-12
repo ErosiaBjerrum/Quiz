@@ -2,11 +2,26 @@
 
 ## 1. Project philosophy
 - Projektet er både et uddannelsesprojekt og en funktionel quizapplikation.
-- Prioritér simpel, læsbar og vedligeholdelsesvenlig kode.
-- Koden skal kunne forstås, forklares og vedligeholdes af en datamatikerstuderende.
-- Følg KISS (Keep It Simple), DRY (Don't Repeat Yourself) og YAGNI (You Aren't Gonna Need It).
+- Prioritér læsbar og vedligeholdelsesvenlig kode i begge projekter.
+- Følg KISS (Keep It Simple), DRY (Don't Repeat Yourself) og YAGNI (You Aren't Gonna Need It) i begge projekter.
 - Undgå overengineering, unødvendige abstraktioner og for tidlig optimering.
 - Implementér ikke fremtidig funktionalitet uden eksplicit instruktion.
+
+### Arkitektur – Thin Client, Fat Server
+
+- Placér primært forretningslogik, spilregler, pointberegning, sikkerhed og datavalidering i backend. Genbrug backendens regler fra frontend gennem de eksisterende grænseflader.
+- Hold frontendens ansvar til præsentation, brugerinteraktion, navigation og nødvendig lokal tilstand. Flyt kompleksitet til backend, når den hører til serverens ansvar og giver en enklere arkitektur.
+
+### Frontendens enkelhed
+
+Den kommende eksamen omhandler udelukkende frontend og bygger på syv ugers undervisning i grundlæggende frontendudvikling.
+
+- Skriv så kort, enkel og letforståelig JavaScript- og React-kode som muligt, samtidig med at den ønskede funktionalitet bevares. Foretræk grundlæggende mønstre, som en datamatikerstuderende kan forklare og vedligeholde.
+- Prioritér kodeforståelighed frem for maksimal robusthed. Begræns defensiv kode til relevante fejlscenarier, og acceptér dokumenterede begrænsninger, når alternativerne gør frontenden uforholdsmæssigt kompliceret. Bevar grundlæggende sikkerhed og centrale spilregler.
+
+### Backend
+
+Backend er uden for den kommende eksamens omfang. Mere omfattende eller avanceret backendkode er acceptabel, når den har et konkret formål, forbedrer sikkerheden eller forenkler frontenden.
 
 ## 2. Project specification
 - Den fælles projektspecifikation findes i `quiz-frontend/PROJECT.md` i vores workspace og gælder for både frontend og backend.
@@ -26,7 +41,6 @@
 - Undgå urelateret refaktorering.
 - Bevar eksisterende funktionalitet, medmindre andet er aftalt.
 - Kontrollér konsekvenserne af ændringer for både frontend og backend.
-- Undgå at duplikere forretningslogik mellem frontend og backend.
 
 ## 4. Autonomy and decision-making
 - Træf selvstændigt mindre tekniske beslutninger inden for opgavens rammer.
@@ -51,7 +65,7 @@
 - Brug et isoleret testmiljø, og ryd sekvensens egne midlertidige ressourcer op, også ved fejl. Følg de eksisterende godkendelses- og sikkerhedsregler for hvert trin.
 - Tilføj eller opdatér relevante tests ved ændring af funktionalitet.
 - Ændr aldrig tests blot for at få dem til at bestå.
-- Svæk aldrig sikkerhed, validering eller fejlhåndtering for at få funktionalitet til at virke.
+- Bevar grundlæggende sikkerhed, nødvendig validering og fejlhåndtering for almindelige fejl. Afklar og dokumentér eventuelle bevidste begrænsninger i håndteringen af sjældne fejlscenarier.
 - Rapportér, hvilke kontroller der faktisk er afviklet, og hvad resultatet var.
 - Rapportér eventuelle fejl og kontroller, der ikke kunne afvikles.
 - Skeln tydeligt mellem kodegennemgang og funktionalitet verificeret gennem afvikling.

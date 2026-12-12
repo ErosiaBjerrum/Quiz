@@ -17,6 +17,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
@@ -115,59 +116,53 @@ class QuizFiltersTest {
         String hostToken = room.get("participantToken").asText();
         JsonNode guest = post("/quizzes/rooms/join",
                 Map.of("username", "Gæst", "roomCode", room.get("roomCode").asText()), 200);
-        assertEquals(5, guest.get("totalQuestions").asInt());
+        assertFalse(guest.has("totalQuestions"));
 
-        BlockingQueue<String> messages = new LinkedBlockingQueue<>();
-        BlockingQueue<String> guestMessages = new LinkedBlockingQueue<>();
+        BlockingQueue<JsonNode> messages = new LinkedBlockingQueue<>();
+        BlockingQueue<JsonNode> guestMessages = new LinkedBlockingQueue<>();
         URI uri = URI.create("ws://localhost:" + app.port() + "/ws/quiz/" + sessionId);
         try (HttpClient client = HttpClient.newHttpClient()) {
             WebSocket hostSocket = connect(client, uri, messages, hostToken);
             WebSocket guestSocket = connect(client, uri, guestMessages, guest.get("participantToken").asText());
             try {
-                assertEquals("PARTICIPANTS_UPDATED", messages.poll(5, TimeUnit.SECONDS));
+                nextEvent(messages, "PARTICIPANTS_UPDATED", 5);
                 hostSocket.sendText("START", true).get(5, TimeUnit.SECONDS);
                 var questions = new HashSet<Long>();
                 int hostMax = 0;
                 int guestMax = 0;
                 for (int round = 0; round < 5; round++) {
-                    JsonNode question = nextJson(messages);
+                    JsonNode data = awaitEvent(messages, "QUESTION");
+                    JsonNode question = data.path("question");
                     assertTrue(questions.add(question.get("id").asLong()));
                     String text = question.get("text").asText();
                     assertTrue(text.startsWith("Natur") || text.startsWith("Historie"), text);
-                    assertEquals(30_000, question.get("deadline").asLong() - question.get("serverTime").asLong());
+                    assertEquals(30_000, data.get("deadline").asLong() - data.get("serverTime").asLong());
                     hostMax += pointsFor(question) * 500;
                     long answerId = correctAnswerId(question);
                     hostSocket.sendText("ANSWER:" + answerId, true).get(5, TimeUnit.SECONDS);
-                    assertEquals("ANSWER_RECEIVED", messages.poll(5, TimeUnit.SECONDS));
+                    nextEvent(messages, "ANSWER_RECEIVED", 5);
                     if (round < 4) {
                         guestMax += pointsFor(question) * 500;
                         guestSocket.sendText("ANSWER:" + answerId, true).get(5, TimeUnit.SECONDS);
                     }
-                    assertEquals("CORRECT_ANSWER_ID:" + answerId, messages.poll(35, TimeUnit.SECONDS));
-                    assertEquals("CORRECT_ANSWER:Korrekt", messages.poll(5, TimeUnit.SECONDS));
+                    JsonNode feedback = nextEvent(messages, "FEEDBACK", 35);
+                    assertEquals(answerId, feedback.path("correctAnswerId").asLong());
+                    assertTrue(feedback.path("correct").booleanValue());
+                    JsonNode guestFeedback = awaitEvent(guestMessages, "FEEDBACK");
+                    assertEquals(answerId, guestFeedback.path("correctAnswerId").asLong());
+                    assertEquals(JSON.getNodeFactory().booleanNode(round < 4), guestFeedback.path("correct"));
                     if (round == 4) {
                         guestSocket.sendText("ANSWER:" + answerId, true).get(5, TimeUnit.SECONDS);
-                        String reply;
-                        do {
-                            reply = guestMessages.poll(5, TimeUnit.SECONDS);
-                            assertNotNull(reply);
-                        } while (!reply.startsWith("ERROR:"));
-                        assertEquals("ERROR: Question is not active", reply);
+                        assertEquals("Question is not active", awaitEvent(guestMessages, "ERROR").path("message").asText());
                     }
                     hostSocket.sendText("NEXT", true).get(5, TimeUnit.SECONDS);
                 }
-                String finalMessage = messages.poll(5, TimeUnit.SECONDS);
-                assertNotNull(finalMessage);
-                assertTrue(finalMessage.startsWith("QUIZ_FINISHED:"));
-                JsonNode finalScores = JSON.readTree(finalMessage.substring("QUIZ_FINISHED:".length()));
-                assertTrue(finalScores.get("Vært").asInt() >= hostMax / 2 && finalScores.get("Vært").asInt() <= hostMax);
-                assertTrue(finalScores.get("Gæst").asInt() >= guestMax / 2 && finalScores.get("Gæst").asInt() <= guestMax);
-                String guestFinal;
-                do {
-                    guestFinal = guestMessages.poll(5, TimeUnit.SECONDS);
-                    assertNotNull(guestFinal);
-                } while (!guestFinal.startsWith("QUIZ_FINISHED:"));
-                assertEquals(finalMessage, guestFinal);
+                JsonNode result = nextEvent(messages, "QUIZ_FINISHED", 5);
+                var scores = new HashMap<String, Integer>();
+                result.path("rows").forEach(row -> scores.put(row.path("name").asText(), row.path("score").asInt()));
+                assertTrue(scores.get("Vært") >= hostMax / 2 && scores.get("Vært") <= hostMax);
+                assertTrue(scores.get("Gæst") >= guestMax / 2 && scores.get("Gæst") <= guestMax);
+                assertEquals(result, awaitEvent(guestMessages, "QUIZ_FINISHED"));
             } finally {
                 hostSocket.abort();
                 guestSocket.abort();
@@ -175,7 +170,7 @@ class QuizFiltersTest {
         }
     }
 
-    private WebSocket connect(HttpClient client, URI uri, BlockingQueue<String> messages, String participantToken)
+    private WebSocket connect(HttpClient client, URI uri, BlockingQueue<JsonNode> messages, String participantToken)
             throws Exception {
         WebSocket socket = client.newWebSocketBuilder().buildAsync(uri, new WebSocket.Listener() {
             private final StringBuilder frame = new StringBuilder();
@@ -184,7 +179,11 @@ class QuizFiltersTest {
             public CompletionStage<?> onText(WebSocket ws, CharSequence data, boolean last) {
                 frame.append(data);
                 if (last) {
-                    messages.add(frame.toString());
+                    try {
+                        messages.add(JSON.readTree(frame.toString()));
+                    } catch (IOException exception) {
+                        throw new AssertionError("Invalid WebSocket JSON", exception);
+                    }
                     frame.setLength(0);
                 }
                 ws.request(1);
@@ -192,7 +191,7 @@ class QuizFiltersTest {
             }
         }).get(5, TimeUnit.SECONDS);
         socket.sendText("AUTH:" + participantToken, true).get(5, TimeUnit.SECONDS);
-        assertEquals("READY", messages.poll(5, TimeUnit.SECONDS));
+        nextEvent(messages, "READY", 5);
         return socket;
     }
 
@@ -237,14 +236,20 @@ class QuizFiltersTest {
         return JSON.readTree(body);
     }
 
-    private JsonNode nextJson(BlockingQueue<String> messages) throws Exception {
-        for (int i = 0; i < 6; i++) {
-            String message = messages.poll(5, TimeUnit.SECONDS);
-            assertNotNull(message, "No WebSocket response");
-            assertFalse(message.startsWith("ERROR:"), message);
-            if (message.startsWith("{")) return JSON.readTree(message);
+    private JsonNode nextEvent(BlockingQueue<JsonNode> messages, String type, int timeout) throws InterruptedException {
+        JsonNode message = messages.poll(timeout, TimeUnit.SECONDS);
+        assertNotNull(message, "Missing WebSocket message: " + type);
+        assertEquals(type, message.path("type").asText());
+        return message.path("data");
+    }
+
+    private JsonNode awaitEvent(BlockingQueue<JsonNode> messages, String type) throws InterruptedException {
+        for (JsonNode message; (message = messages.poll(7, TimeUnit.SECONDS)) != null;) {
+            String actualType = message.path("type").asText();
+            if (type.equals(actualType)) return message.path("data");
+            assertNotEquals("ERROR", actualType, message.toString());
         }
-        return fail("No JSON WebSocket response");
+        return fail("Missing WebSocket message: " + type);
     }
 
     private long correctAnswerId(JsonNode question) {

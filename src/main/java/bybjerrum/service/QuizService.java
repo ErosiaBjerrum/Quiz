@@ -3,10 +3,10 @@ package bybjerrum.service;
 import bybjerrum.dto.QuizAnswerResponseDTO;
 import bybjerrum.entity.*;
 
+import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.LinkedHashMap;
+import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 
@@ -300,14 +300,33 @@ public class QuizService {
     }
 
     public List<String> getRoomParticipants(int sessionId, String participantToken, Set<String> connectedTokens) {
-        int hostId = requireRoomParticipant(sessionId, participantToken).getQuizSession().getHostContestantId();
+        QuizSession session = requireRoomParticipant(sessionId, participantToken).getQuizSession();
+        return connectedPlayers(session, connectedTokens).stream()
+                .map(player -> player.getContestant().getUsername()).toList();
+    }
 
-        return contestantQuizSessionDAO.getAllBySessionId(sessionId)
+    public record LobbyStatus(List<String> participants, boolean canStart) {}
+
+    public LobbyStatus getLobbyStatus(int sessionId, Set<String> connectedTokens) {
+        QuizSession session = getMultiplayerRoom(sessionId);
+        var players = connectedPlayers(session, connectedTokens);
+        boolean hostConnected = players.stream()
+                .anyMatch(player -> player.getContestant().getId() == session.getHostContestantId());
+        return new LobbyStatus(players.stream().map(player -> player.getContestant().getUsername()).toList(),
+                hostConnected && canStartMultiplayerQuiz(session, connectedTokens));
+    }
+
+    private List<ContestantQuizSession> connectedPlayers(QuizSession session, Set<String> connectedTokens) {
+        int hostId = session.getHostContestantId();
+        return contestantQuizSessionDAO.getAllBySessionId(session.getId())
                 .stream()
                 .filter(participation -> connectedTokens.contains(participation.getParticipantToken()))
                 .sorted(Comparator.comparing(participation -> participation.getContestant().getId() != hostId))
-                .map(participation -> participation.getContestant().getUsername())
                 .toList();
+    }
+
+    private boolean canStartMultiplayerQuiz(QuizSession session, Set<String> connectedTokens) {
+        return session.getPhase() == QuizPhase.LOBBY && connectedTokens.size() >= MIN_PLAYERS;
     }
 
     public ContestantQuizSession requireRoomParticipant(int sessionId, String participantToken) {
@@ -333,7 +352,7 @@ public class QuizService {
             throw new BadRequestResponse("Quiz has already started");
         }
 
-        if (connectedTokens.size() < MIN_PLAYERS || !connectedTokens.contains(participantToken)) {
+        if (!canStartMultiplayerQuiz(session, connectedTokens) || !connectedTokens.contains(participantToken)) {
             throw new BadRequestResponse("Not enough players to start the quiz");
         }
         contestantQuizSessionDAO.getAllBySessionId(sessionId).stream()
@@ -443,7 +462,9 @@ public class QuizService {
 
     // Calculates scores when a question ends instead of
     // when a player submits their answer.
-    public void finishMultiplayerQuestion(int sessionId) {
+    public record RoundFeedback(long correctAnswerId, int current, int total, Set<String> correctTokens) {}
+
+    public RoundFeedback finishMultiplayerQuestion(int sessionId) {
 
         QuizSession session = quizSessionDAO.getById(sessionId);
 
@@ -457,11 +478,13 @@ public class QuizService {
         List<ContestantQuizSession> participants =
                 contestantQuizSessionDAO.getAllBySessionId(sessionId);
 
+        Set<String> correctTokens = new HashSet<>();
         for (ContestantQuizSession participant : participants) {
 
             Long answerId = participant.getSelectedAnswerId();
 
             if (answerId != null && isCorrectAnswer(question, answerId)) {
+                correctTokens.add(participant.getParticipantToken());
                 int points = calculateMultiplayerPoints(question.getDifficulty(), session.getScoringMode(),
                         participant.getAnswerElapsedMillis());
 
@@ -472,26 +495,27 @@ public class QuizService {
 
         session.setPhase(QuizPhase.RESULT);
         quizSessionDAO.update(session);
+        return new RoundFeedback(findCorrectAnswer(question).getId(),
+                session.getCurrentQuestionIndex() + 1, session.getNumberOfQuestions(), correctTokens);
     }
 
-    public Map<String, Integer> getMultiplayerScores(int sessionId) {
-        Map<String, Integer> scores = new LinkedHashMap<>();
+    public record Standing(String name, int score, int rank) {}
 
-        for (ContestantQuizSession participant :
-                contestantQuizSessionDAO.getAllBySessionId(sessionId)) {
-
-            scores.put(
-                    participant.getContestant().getUsername(),
-                    participant.getScore()
-            );
+    public List<Standing> getMultiplayerStandings(int sessionId) {
+        var players = contestantQuizSessionDAO.getAllBySessionId(sessionId).stream()
+                .sorted(Comparator.comparingInt(ContestantQuizSession::getScore).reversed()
+                        .thenComparing(player -> player.getContestant().getUsername()))
+                .toList();
+        var standings = new ArrayList<Standing>();
+        int rank = 0;
+        int previousScore = -1;
+        for (var player : players) {
+            int score = player.getScore();
+            if (score != previousScore) rank++;
+            standings.add(new Standing(player.getContestant().getUsername(), score, rank));
+            previousScore = score;
         }
-
-        return scores;
-    }
-
-    public Answer getCorrectAnswer(int sessionId) {
-        Question question = currentQuestion(getMultiplayerRoom(sessionId));
-        return findCorrectAnswer(question);
+        return standings;
     }
 
     public QuizSession requireMultiplayerResult(int sessionId, String participantToken) {

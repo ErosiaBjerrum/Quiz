@@ -285,12 +285,35 @@ class QuizServiceTest {
 
         quizService.finishMultiplayerQuestion(session.getId());
 
-        var scores = quizService.getMultiplayerScores(session.getId());
-
-        assertEquals(2, scores.get("Host"));
-        assertEquals(0, scores.get("Player2"));
+        assertEquals(List.of(new QuizService.Standing("Host", 2, 1),
+                new QuizService.Standing("Player2", 0, 2)), quizService.getMultiplayerStandings(session.getId()));
     }
 
+
+    @Test
+    void standingsUseDenseRanksAfterTiedScores() {
+        var host = quizService.createMultiplayerRoomWithFilters(
+                "Vært", 5, List.of(Difficulty.EASY), List.of(), ScoringMode.CLASSIC);
+        int sessionId = host.getQuizSession().getId();
+        var ada = quizService.joinMultiplayerRoom(sessionId, "Ada", UUID.randomUUID().toString());
+        var bo = quizService.joinMultiplayerRoom(sessionId, "Bo", UUID.randomUUID().toString());
+        var dia = quizService.joinMultiplayerRoom(sessionId, "Dia", UUID.randomUUID().toString());
+        var first = quizService.startMultiplayerQuiz(sessionId, host.getParticipantToken(),
+                Set.of(host.getParticipantToken(), ada.getParticipantToken(), bo.getParticipantToken(), dia.getParticipantToken()));
+        long firstAnswer = first.getAnswers().stream().filter(Answer::isCorrect).findFirst().orElseThrow().getId();
+        for (var player : List.of(host, ada, bo)) {
+            quizService.submitMultiplayerAnswer(sessionId, player.getParticipantToken(), firstAnswer, 100);
+        }
+        quizService.finishMultiplayerQuestion(sessionId);
+        var second = quizService.nextMultiplayerQuestion(sessionId, host.getParticipantToken());
+        long secondAnswer = second.getAnswers().stream().filter(Answer::isCorrect).findFirst().orElseThrow().getId();
+        quizService.submitMultiplayerAnswer(sessionId, host.getParticipantToken(), secondAnswer, 100);
+        quizService.finishMultiplayerQuestion(sessionId);
+
+        assertEquals(List.of(new QuizService.Standing("Vært", 4, 1),
+                new QuizService.Standing("Ada", 2, 2), new QuizService.Standing("Bo", 2, 2),
+                new QuizService.Standing("Dia", 0, 3)), quizService.getMultiplayerStandings(sessionId));
+    }
 
     @Test
     void testConcurrentMultiplayerAnswers() throws Exception {
@@ -321,7 +344,8 @@ class QuizServiceTest {
 
         assertTrue(quizService.haveAllParticipantsAnswered(session.getId()));
         quizService.finishMultiplayerQuestion(session.getId());
-        assertEquals(java.util.Map.of("Host", 1_000, "Player2", 500), quizService.getMultiplayerScores(session.getId()));
+        assertEquals(List.of(new QuizService.Standing("Host", 1_000, 1),
+                new QuizService.Standing("Player2", 500, 2)), quizService.getMultiplayerStandings(session.getId()));
     }
 
 

@@ -115,7 +115,31 @@ The backend runs on port `7070` by default for local development. The production
 
 Singleplayer question, answer and status requests and the multiplayer participant list require the `X-Quiz-Token` header. Use the private participation token returned when the player starts or joins a quiz. Room codes let players join the lobby.
 
-On the multiplayer WebSocket at `/ws/quiz/{sessionId}`, send `AUTH:<participantToken>` as the first text message and wait for `READY`. The server binds the connection to that participant before sending room updates. The commands are `START`, `ANSWER:<answerId>`, `NEXT` and `LEAVE`. The host is required for `START` and `NEXT`.
+### Multiplayer WebSocket
+
+The room join response contains `sessionId`, `roomCode` and `participantToken`. Connect to `/ws/quiz/{sessionId}` and send `AUTH:<participantToken>` as the first text message. The server validates the participant before sending `READY` and any room updates. React uses this socket for the lobby roster and question count.
+
+Every server message is a JSON object with `type` and `data`:
+
+```json
+{"type":"READY","data":{"participants":["Vært","Gæst"],"canStart":true}}
+```
+
+| Type | Data |
+|---|---|
+| `READY`, `PARTICIPANTS_UPDATED` | `participants` with the host first, and `canStart` for the room |
+| `CLOCK`, `COUNTDOWN` | `serverTime` in Unix milliseconds, or `seconds` remaining, respectively |
+| `QUESTION` | `question`, `progress: { current, total }`, `serverTime` and `deadline` in Unix milliseconds |
+| `ANSWER_RECEIVED` | Empty data. Only the player who sent the accepted answer receives this event |
+| `FEEDBACK` | `correctAnswerId`, the player's own `correct` flag, and `nextAction` (`NEXT_QUESTION`, `SHOW_LEADERBOARD` or `SHOW_RESULT`). Sent after the question ends |
+| `LEADERBOARD` | `progress` and ranked `rows` |
+| `QUIZ_FINISHED` | Ranked `rows` |
+| `HOST_LEFT`, `NOT_ENOUGH_PLAYERS` | Empty data |
+| `ERROR` | `message` explaining why a command was rejected |
+
+Client commands remain plain text. Use `CLOCK` to synchronize time, `START` to start the countdown, `ANSWER:<answerId>` to answer, `NEXT` from feedback and `CONTINUE` from the leaderboard. The server restricts `START`, `NEXT` and `CONTINUE` to the host and enforces the current game phase. To leave, close the WebSocket. The server applies the same departure rules for an intentional close or a lost connection.
+
+The host can open the leaderboard after every fifth question before the last one. After the last question, the host opens the final result. The server sends standings when the respective screen opens. Each row has `name`, `score` and `rank`. Equal scores share a rank, for example 1, 2, 2, 3.
 
 ### Example: Start a quiz
 

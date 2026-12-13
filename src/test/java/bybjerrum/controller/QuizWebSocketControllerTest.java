@@ -231,6 +231,8 @@ class QuizWebSocketControllerTest {
                 assertExactlyOneAdmitted(first, second);
                 assertEquals(10, get(http, "/quizzes/rooms/" + sessionId + "/participants", hostToken).size());
                 assertEquals(10, new ContestantQuizSessionDAO(emf).getAllBySessionId(sessionId).size());
+                assertEquals("ROOM_FULL", post(http, "/quizzes/rooms/join",
+                        Map.of("roomCode", roomCode, "username", "Ny spiller"), 400).path("code").asText());
             } finally {
                 existingGuests.forEach(QuizSocket::close);
             }
@@ -247,12 +249,17 @@ class QuizWebSocketControllerTest {
             String hostToken = room.get("participantToken").asText();
             String guestName = "Ø".repeat(15);
 
+            assertEquals("ROOM_NOT_FOUND", post(http, "/quizzes/rooms/join",
+                    Map.of("roomCode", "00000", "username", guestName), 404).path("code").asText());
             for (String invalid : List.of(" \u00a0 ", " " + "Æ".repeat(16) + " ")) {
-                post(http, "/quizzes/rooms", Map.of(
-                        "username", invalid, "numberOfQuestions", 5, "difficulties", List.of("EASY")), 400);
-                post(http, "/quizzes/rooms/join", Map.of("roomCode", roomCode, "username", invalid), 400);
+                assertEquals("INVALID_PLAYER_NAME", post(http, "/quizzes/rooms", Map.of(
+                        "username", invalid, "numberOfQuestions", 5, "difficulties", List.of("EASY")), 400)
+                        .path("code").asText());
+                assertEquals("INVALID_PLAYER_NAME", post(http, "/quizzes/rooms/join",
+                        Map.of("roomCode", roomCode, "username", invalid), 400).path("code").asText());
             }
-            post(http, "/quizzes/rooms/join", Map.of("roomCode", roomCode, "username", " søREN åsE "), 400);
+            assertEquals("PLAYER_NAME_TAKEN", post(http, "/quizzes/rooms/join",
+                    Map.of("roomCode", roomCode, "username", " søREN åsE "), 400).path("code").asText());
             String guestToken = join(http, roomCode, "  " + guestName + "  ");
             try (QuizSocket host = new QuizSocket(http, sessionId);
                  QuizSocket guest = new QuizSocket(http, sessionId)) {
@@ -320,7 +327,8 @@ class QuizWebSocketControllerTest {
                     assertEquals(admitted ? 3 : 2, members.size());
                     assertEquals(admitted, members.stream()
                             .anyMatch(member -> waitingToken.equals(member.getParticipantToken())));
-                    post(http, "/quizzes/rooms/join", Map.of("roomCode", roomCode, "username", "Ny gæst"), 400);
+                    assertEquals("ROOM_ALREADY_STARTED", post(http, "/quizzes/rooms/join",
+                            Map.of("roomCode", roomCode, "username", "Ny gæst"), 400).path("code").asText());
                     host.closeGracefully();
                     guest.await("HOST_LEFT");
                 }
@@ -717,7 +725,7 @@ class QuizWebSocketControllerTest {
                 .build();
         HttpResponse<String> reply = client.send(request, HttpResponse.BodyHandlers.ofString());
         assertEquals(expectedStatus, reply.statusCode());
-        return expectedStatus < 400 ? json.readTree(reply.body()) : null;
+        return json.readTree(reply.body());
     }
 
     private JsonNode get(HttpClient client, String path, String participantToken) throws Exception {

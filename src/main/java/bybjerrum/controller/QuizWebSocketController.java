@@ -421,7 +421,7 @@ public class QuizWebSocketController {
     }
 
     private void sendQuestion(int sessionId, Question question, Progress progress) {
-        var questionView = QuestionMapper.toCurrentQuestionDTO(question);
+        var questionView = QuestionMapper.toCurrentQuestionDTO(question, sessionId, progress.current() - 1);
         long serverTime = System.currentTimeMillis();
         long startedAtNanos = System.nanoTime();
         long deadline = serverTime + MULTIPLAYER_QUESTION_DURATION_MS;

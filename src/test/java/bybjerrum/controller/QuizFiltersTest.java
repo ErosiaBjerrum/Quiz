@@ -83,22 +83,37 @@ class QuizFiltersTest {
         var ids = new HashSet<Long>();
         int easy = 0;
         int nature = 0;
+        JsonNode round = quiz.path("round");
         for (int i = 0; i < 10; i++) {
-            String body = given().port(app.port()).header("X-Quiz-Token", participantToken)
-                    .get("/quizzes/" + sessionId + "/question")
-                    .then().statusCode(200).extract().asString();
-            JsonNode question = JSON.readTree(body);
+            assertEquals(i + 1, round.path("progress").path("current").asInt());
+            assertEquals(10, round.path("progress").path("total").asInt());
+            JsonNode question = round.path("question");
             assertTrue(ids.add(question.get("id").asLong()));
             String text = question.get("text").asText();
             assertTrue(text.startsWith("Natur") || text.startsWith("Historie"), text);
             if (text.startsWith("Natur")) nature++;
             int points = pointsFor(question);
+            assertEquals(points, question.path("basePoints").intValue());
             if (points == 1) easy++;
             String feedback = given().port(app.port()).header("X-Quiz-Token", participantToken)
                     .contentType(ContentType.JSON).body(Map.of("answerId", correctAnswerId(question)))
                     .post("/quizzes/" + sessionId + "/answer").then().statusCode(200).extract().asString();
             JsonNode result = JSON.readTree(feedback);
             assertEquals(points, result.get("pointsEarned").asInt());
+            assertEquals(i == 9, result.path("finished").asBoolean());
+            round = result.path("nextRound");
+            if (i == 9) {
+                assertTrue(round.isNull());
+                assertEquals(30, result.path("maxScore").asInt());
+                assertEquals(30, result.path("totalScore").asInt());
+            } else {
+                assertEquals(5, round.path("question").size());
+                assertEquals(2, round.path("question").path("answers").size());
+                for (JsonNode answer : round.path("question").path("answers")) {
+                    assertEquals(2, answer.size());
+                    assertTrue(answer.has("id") && answer.has("text"));
+                }
+            }
         }
         assertEquals(5, easy);
         assertEquals(5, nature);
@@ -137,6 +152,7 @@ class QuizFiltersTest {
                     String text = question.get("text").asText();
                     assertTrue(text.startsWith("Natur") || text.startsWith("Historie"), text);
                     assertEquals(30_000, data.get("deadline").asLong() - data.get("serverTime").asLong());
+                    assertEquals(pointsFor(question), question.path("basePoints").intValue());
                     hostMax += pointsFor(question) * 500;
                     long answerId = correctAnswerId(question);
                     hostSocket.sendText("ANSWER:" + answerId, true).get(5, TimeUnit.SECONDS);
@@ -199,12 +215,15 @@ class QuizFiltersTest {
     void rejectsEmptyUnknownAndUnfulfillableFilters() throws Exception {
         given().port(app.port()).contentType(ContentType.JSON)
                 .body(Map.of("username", "Tester", "numberOfQuestions", 5, "difficulties", List.of()))
-                .post("/quizzes").then().statusCode(400);
+                .post("/quizzes").then().statusCode(400).body("code", equalTo("INVALID_REQUEST"));
         given().port(app.port()).contentType(ContentType.JSON)
                 .body(Map.of("username", "Tester", "numberOfQuestions", 5, "categoryIds", List.of(Long.MAX_VALUE)))
-                .post("/quizzes/rooms").then().statusCode(400);
-        assertEquals("Not enough questions available", post("/quizzes", settings("Tester", 15), 400)
-                .get("msg").asText());
+                .post("/quizzes/rooms").then().statusCode(400).body("code", equalTo("INVALID_REQUEST"));
+        for (String route : List.of("/quizzes", "/quizzes/rooms")) {
+            JsonNode error = post(route, settings("Tester", 15), 400);
+            assertEquals("Not enough questions available", error.path("msg").asText());
+            assertEquals("NOT_ENOUGH_QUESTIONS", error.path("code").asText());
+        }
     }
 
     @Test

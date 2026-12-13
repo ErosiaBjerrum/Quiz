@@ -4,6 +4,8 @@ import bybjerrum.config.HibernateConfig;
 import bybjerrum.dao.*;
 import bybjerrum.dto.QuizAnswerResponseDTO;
 import bybjerrum.entity.*;
+import bybjerrum.mapper.AnswerOptions;
+import io.javalin.http.HttpResponseException;
 import jakarta.persistence.EntityManagerFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -109,13 +111,14 @@ class QuizServiceTest {
 
         QuizSession session = player.getQuizSession();
         String participantToken = player.getParticipantToken();
-        Question question = quizService.getCurrentQuestion(session.getId(), participantToken);
+        Question question = currentQuestion(session.getId());
 
-        Long correctAnswerId = question.getAnswers().stream()
+        Answer correctAnswer = question.getAnswers().stream()
                 .filter(Answer::isCorrect)
                 .findFirst()
-                .orElseThrow()
-                .getId();
+                .orElseThrow();
+        long correctAnswerId = optionId(session.getId(), question, correctAnswer);
+        assertNotEquals(correctAnswer.getId(), correctAnswerId);
 
         QuizAnswerResponseDTO response = quizService.submitAnswer(
                 session.getId(), participantToken, correctAnswerId);
@@ -146,15 +149,54 @@ class QuizServiceTest {
         assertSingleplayerAnswerRace(false);
     }
 
+    @Test
+    void rollsBackScoreAndProgressIfTheNextQuestionCannotBePrepared() {
+        var player = quizService.startQuizWithFilters("Testspiller", 5, List.of(Difficulty.EASY), List.of());
+        int sessionId = player.getQuizSession().getId();
+        String token = player.getParticipantToken();
+        Question first = currentQuestion(sessionId);
+        long correctAnswerId = optionId(sessionId, first, first.getAnswers().stream()
+                .filter(Answer::isCorrect).findFirst().orElseThrow());
+        long nextQuestionId = quizSessionDAO.getById(sessionId).getQuestions().get(1).getId();
+
+        try (var em = HibernateConfig.getEntityManagerFactoryForTest().createEntityManager()) {
+            em.getTransaction().begin();
+            em.find(Question.class, nextQuestionId).setDifficulty(null);
+            em.getTransaction().commit();
+        }
+
+        assertThrows(NullPointerException.class, () -> quizService.submitAnswer(sessionId, token, correctAnswerId));
+        var savedSession = quizSessionDAO.getById(sessionId);
+        assertEquals(0, participationDAO.getBySessionId(sessionId).getScore());
+        assertEquals(0, savedSession.getCurrentQuestionIndex());
+        assertFalse(savedSession.isFinished());
+    }
+
+    private Question currentQuestion(int sessionId) {
+        QuizSession session = quizSessionDAO.getById(sessionId);
+        return session.getQuestions().get(session.getCurrentQuestionIndex());
+    }
+
+    private long optionId(int sessionId, Question question, Answer answer) {
+        int index = quizSessionDAO.getById(sessionId).getCurrentQuestionIndex();
+        return AnswerOptions.idFor(AnswerOptions.forRound(sessionId, index, question), answer);
+    }
+
+    private long optionId(int sessionId, Question question, boolean correct) {
+        return optionId(sessionId, question, question.getAnswers().stream()
+                .filter(answer -> answer.isCorrect() == correct).findFirst().orElseThrow());
+    }
+
     private void assertSingleplayerAnswerRace(boolean sameAnswer) throws Exception {
         ContestantQuizSession player = quizService.startQuizWithFilters("Testspiller", 5, List.of(Difficulty.EASY), List.of());
         QuizSession session = player.getQuizSession();
         int sessionId = session.getId();
         String participantToken = player.getParticipantToken();
-        Question first = quizService.getCurrentQuestion(sessionId, participantToken);
+        Question first = currentQuestion(sessionId);
         Answer correct = first.getAnswers().stream().filter(Answer::isCorrect).findFirst().orElseThrow();
         Answer second = sameAnswer ? correct
                 : first.getAnswers().stream().filter(answer -> !answer.isCorrect()).findFirst().orElseThrow();
+        var options = AnswerOptions.forRound(sessionId, 0, first);
         var ready = new CountDownLatch(2);
         var start = new CountDownLatch(1);
 
@@ -164,7 +206,8 @@ class QuizServiceTest {
                 ready.countDown();
                 assertTrue(start.await(5, TimeUnit.SECONDS));
                 try {
-                    QuizAnswerResponseDTO response = quizService.submitAnswer(sessionId, participantToken, answer.getId());
+                    QuizAnswerResponseDTO response = quizService.submitAnswer(sessionId, participantToken,
+                            AnswerOptions.idFor(options, answer));
                     assertEquals(answer.isCorrect(), response.isCorrect());
                     return response;
                 } catch (IllegalArgumentException duplicate) {
@@ -190,14 +233,13 @@ class QuizServiceTest {
         assertEquals(expectedScore, quizService.getQuizStatus(sessionId, participantToken).getScore());
 
         for (int i = 1; i < session.getNumberOfQuestions(); i++) {
-            Question next = quizService.getCurrentQuestion(sessionId, participantToken);
-            Long wrongAnswerId = next.getAnswers().stream()
-                    .filter(answer -> !answer.isCorrect()).findFirst().orElseThrow().getId();
+            Question next = currentQuestion(sessionId);
+            long wrongAnswerId = optionId(sessionId, next, false);
             quizService.submitAnswer(sessionId, participantToken, wrongAnswerId);
         }
 
         assertThrows(IllegalArgumentException.class,
-                () -> quizService.submitAnswer(sessionId, participantToken, correct.getId()));
+                () -> quizService.submitAnswer(sessionId, participantToken, AnswerOptions.idFor(options, correct)));
         var result = quizService.getQuizStatus(sessionId, participantToken);
         assertTrue(result.isFinished());
         assertEquals(5, result.getAnsweredQuestions());
@@ -214,14 +256,9 @@ class QuizServiceTest {
 
         for (int i = 0; i < 5; i++) {
 
-            Question question =
-                    quizService.getCurrentQuestion(session.getId(), participantToken);
+            Question question = currentQuestion(session.getId());
 
-            Long correctAnswerId = question.getAnswers().stream()
-                    .filter(Answer::isCorrect)
-                    .findFirst()
-                    .orElseThrow()
-                    .getId();
+            long correctAnswerId = optionId(session.getId(), question, true);
 
             quizService.submitAnswer(session.getId(), participantToken, correctAnswerId);
         }
@@ -258,6 +295,57 @@ class QuizServiceTest {
     }
 
     @Test
+    void reusesFinishedCodesAndRejectsAllocationWhenAllCodesAreActive() throws Exception {
+        var host = quizService.createMultiplayerRoomWithFilters(
+                "Tidligere vært", 5, List.of(Difficulty.EASY), List.of(), null);
+        int finishedId = host.getQuizSession().getId();
+        String oldCode = host.getQuizSession().getRoomCode();
+        String freeCode = oldCode.equals("0000") ? "0001" : "0000";
+        host.setScore(7);
+        participationDAO.update(host);
+        quizService.leaveMultiplayerQuiz(finishedId, host.getParticipantToken());
+
+        try (var em = HibernateConfig.getEntityManagerFactoryForTest().createEntityManager()) {
+            em.getTransaction().begin();
+            em.createNativeQuery("""
+                    INSERT INTO quizsession (roomcode, phase, finished, numberofquestions, currentquestionindex)
+                    SELECT code, 'LOBBY', false, 5, 0
+                    FROM (SELECT lpad(cast(n AS text), 4, '0') AS code FROM generate_series(0, 9999) AS n) AS pool
+                    WHERE code <> :oldCode AND code <> :freeCode
+                    """).setParameter("oldCode", oldCode).setParameter("freeCode", freeCode).executeUpdate();
+            em.getTransaction().commit();
+        }
+
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var start = new CountDownLatch(1);
+            var first = executor.submit(() -> {
+                start.await();
+                return quizService.createMultiplayerRoomWithFilters("Vært A", 5, List.of(Difficulty.EASY), List.of(), null);
+            });
+            var second = executor.submit(() -> {
+                start.await();
+                return quizService.createMultiplayerRoomWithFilters("Vært B", 5, List.of(Difficulty.EASY), List.of(), null);
+            });
+            start.countDown();
+            var a = first.get(10, TimeUnit.SECONDS).getQuizSession();
+            var b = second.get(10, TimeUnit.SECONDS).getQuizSession();
+            assertEquals(Set.of(oldCode, freeCode), Set.of(a.getRoomCode(), b.getRoomCode()));
+            assertEquals(a.getId(), quizService.requireJoinableRoom(a.getRoomCode(), "Ny spiller").getId());
+        }
+
+        assertTrue(quizSessionDAO.getById(finishedId).isFinished());
+        assertNull(quizSessionDAO.getById(finishedId).getRoomCode());
+        assertEquals(7, participationDAO.getBySessionId(finishedId).getScore());
+        assertNotNull(quizService.requireRoomParticipant(finishedId, host.getParticipantToken()));
+        assertEquals(404, assertThrows(HttpResponseException.class,
+                () -> quizService.getCurrentQuestion(finishedId, host.getParticipantToken())).getStatus());
+        var error = assertThrows(HttpResponseException.class, () -> quizService.createMultiplayerRoomWithFilters(
+                "Vært C", 5, List.of(Difficulty.EASY), List.of(), null));
+        assertEquals(503, error.getStatus());
+        assertEquals("NO_ROOM_CODE_AVAILABLE", error.getDetails().get("code"));
+    }
+
+    @Test
     void testMultiplayerScoring() {
 
         ContestantQuizSession host = quizService.createMultiplayerRoomWithFilters(
@@ -269,13 +357,8 @@ class QuizServiceTest {
         Question question = quizService.startMultiplayerQuiz(
                 session.getId(), host.getParticipantToken(), Set.of(host.getParticipantToken(), player.getParticipantToken()));
 
-        Long correctId = question.getAnswers().stream()
-                .filter(Answer::isCorrect)
-                .findFirst().orElseThrow().getId();
-
-        Long wrongId = question.getAnswers().stream()
-                .filter(a -> !a.isCorrect())
-                .findFirst().orElseThrow().getId();
+        long correctId = optionId(session.getId(), question, true);
+        long wrongId = optionId(session.getId(), question, false);
 
         quizService.submitMultiplayerAnswer(
                 session.getId(), host.getParticipantToken(), correctId, 29_999);
@@ -300,13 +383,13 @@ class QuizServiceTest {
         var dia = quizService.joinMultiplayerRoom(sessionId, "Dia", UUID.randomUUID().toString());
         var first = quizService.startMultiplayerQuiz(sessionId, host.getParticipantToken(),
                 Set.of(host.getParticipantToken(), ada.getParticipantToken(), bo.getParticipantToken(), dia.getParticipantToken()));
-        long firstAnswer = first.getAnswers().stream().filter(Answer::isCorrect).findFirst().orElseThrow().getId();
+        long firstAnswer = optionId(sessionId, first, true);
         for (var player : List.of(host, ada, bo)) {
             quizService.submitMultiplayerAnswer(sessionId, player.getParticipantToken(), firstAnswer, 100);
         }
         quizService.finishMultiplayerQuestion(sessionId);
         var second = quizService.nextMultiplayerQuestion(sessionId, host.getParticipantToken());
-        long secondAnswer = second.getAnswers().stream().filter(Answer::isCorrect).findFirst().orElseThrow().getId();
+        long secondAnswer = optionId(sessionId, second, true);
         quizService.submitMultiplayerAnswer(sessionId, host.getParticipantToken(), secondAnswer, 100);
         quizService.finishMultiplayerQuestion(sessionId);
 
@@ -327,9 +410,7 @@ class QuizServiceTest {
         Question question = quizService.startMultiplayerQuiz(
                 session.getId(), host.getParticipantToken(), Set.of(host.getParticipantToken(), player.getParticipantToken()));
 
-        Long correctId = question.getAnswers().stream()
-                .filter(Answer::isCorrect)
-                .findFirst().orElseThrow().getId();
+        long correctId = optionId(session.getId(), question, true);
 
         CompletableFuture<Void> hostAnswer = CompletableFuture.runAsync(() ->
                 quizService.submitMultiplayerAnswer(

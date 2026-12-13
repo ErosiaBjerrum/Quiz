@@ -116,7 +116,12 @@ class QuizControllerTest {
                 .statusCode(201)
                 .header("Cache-Control", equalTo("no-store"))
                 .body("sessionId", greaterThan(0))
-                .body("participantToken", not(emptyOrNullString()));
+                .body("participantToken", not(emptyOrNullString()))
+                .body("round.progress.current", equalTo(1))
+                .body("round.progress.total", equalTo(5))
+                .body("round.question.answers.size()", equalTo(4))
+                .body("round.question.answers[0].correct", nullValue())
+                .body("round.question.answers[0].isCorrect", nullValue());
     }
 
     @Test
@@ -131,14 +136,16 @@ class QuizControllerTest {
 
                 .statusCode(200)
 
-                .body("text", notNullValue())
-                .body("difficulty", equalTo("EASY"))
+                .body("question.text", notNullValue())
+                .body("question.difficulty", equalTo("EASY"))
+                .body("progress.current", equalTo(1))
+                .body("progress.total", equalTo(5))
 
-                .body("answers.size()", equalTo(4))
+                .body("question.answers.size()", equalTo(4))
 
                 .body("participantToken", nullValue())
-                .body("answers[0].correct", nullValue())
-                .body("answers[0].isCorrect", nullValue());
+                .body("question.answers[0].correct", nullValue())
+                .body("question.answers[0].isCorrect", nullValue());
     }
 
     @Test
@@ -156,7 +163,7 @@ class QuizControllerTest {
 
 
         Long answerId = question.getList(
-                "answers.id", Long.class
+                "question.answers.id", Long.class
         ).stream().findFirst().orElseThrow();
 
         var response = quizRequest(quiz)
@@ -169,6 +176,8 @@ class QuizControllerTest {
                 .statusCode(200)
                 .header("Access-Control-Allow-Origin", nullValue())
                 .body("correctAnswer", equalTo("Korrekt"))
+                .body("finished", equalTo(false))
+                .body("maxScore", nullValue())
                 .extract()
                 .jsonPath();
 
@@ -192,9 +201,11 @@ class QuizControllerTest {
                     .get(quiz.path("question"))
                     .then()
                     .statusCode(200)
+                    .body("progress.current", equalTo(i + 1))
+                    .body("progress.total", equalTo(5))
                     .extract()
                     .jsonPath()
-                    .getLong("answers[0].id");
+                    .getLong("question.answers[0].id");
 
             quizRequest(quiz)
                     .contentType(ContentType.JSON)
@@ -202,7 +213,9 @@ class QuizControllerTest {
                     .when()
                     .post(quiz.path("answer"))
                     .then()
-                    .statusCode(200);
+                    .statusCode(200)
+                    .body("finished", equalTo(i == 4))
+                    .body("maxScore", i == 4 ? equalTo(10) : nullValue());
         }
 
         quizRequest(quiz)
@@ -278,7 +291,7 @@ class QuizControllerTest {
         QuizAccess otherQuiz = startQuiz("/quizzes");
         var originalQuestion = quizRequest(quiz).get(quiz.path("question"))
                 .then().statusCode(200).extract().jsonPath();
-        long correctAnswer = originalQuestion.getLong("answers.find { it.text == 'Korrekt' }.id");
+        long correctAnswer = originalQuestion.getLong("question.answers.find { it.text == 'Korrekt' }.id");
 
         for (String token : new String[]{null, "invalid-participant", otherQuiz.participantToken()}) {
             requestWithToken(token).get(quiz.path("question")).then().statusCode(403);
@@ -288,7 +301,7 @@ class QuizControllerTest {
         }
 
         quizRequest(quiz).get(quiz.path("question")).then().statusCode(200)
-                .body("id", equalTo(originalQuestion.getInt("id")));
+                .body("question.id", equalTo(originalQuestion.getInt("question.id")));
         quizRequest(quiz).get(quiz.path("status")).then().statusCode(200)
                 .body("answeredQuestions", equalTo(0)).body("score", equalTo(0)).body("finished", equalTo(false));
         quizRequest(quiz).contentType(ContentType.JSON)

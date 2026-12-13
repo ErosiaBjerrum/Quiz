@@ -17,37 +17,26 @@ public class QuestionMapper {
                 question.getText(),
                 question.getDifficulty(),
                 question.getCategory().getName(),
-                question.getAnswers().stream()
-                        .map(answer -> new AnswerResponseDTO(
-                                answer.getId(),
-                                answer.getText()
-                        ))
-                        .toList()
+                shuffledOptions(question, 0, -1)
         );
     }
 
-    public static CurrentQuestionDTO toCurrentQuestionDTO(Question question) {
-
-        List<AnswerResponseDTO> answers = question.getAnswers()
-                .stream()
-                .map(answer -> new AnswerResponseDTO(
-                        answer.getId(),
-                        answer.getText()
-                ))
-                .toList();
-
-        answers = new ArrayList<>(answers);
-
-        // Shuffles the answers
-        // so the correct answer is not always in the same position.
-        Collections.shuffle(answers);
-
+    public static CurrentQuestionDTO toCurrentQuestionDTO(Question question, int sessionId, int roundIndex) {
         return new CurrentQuestionDTO(
                 question.getId(),
                 question.getText(),
                 question.getDifficulty(),
-                answers
+                question.getDifficulty().getBasePoints(),
+                shuffledOptions(question, sessionId, roundIndex)
         );
+    }
+
+    private static List<AnswerResponseDTO> shuffledOptions(Question question, int sessionId, int roundIndex) {
+        var answers = new ArrayList<AnswerResponseDTO>();
+        AnswerOptions.forRound(sessionId, roundIndex, question)
+                .forEach((id, answer) -> answers.add(new AnswerResponseDTO(id, answer.getText())));
+        Collections.shuffle(answers);
+        return answers;
     }
 
 }

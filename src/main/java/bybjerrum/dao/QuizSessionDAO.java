@@ -1,15 +1,25 @@
 package bybjerrum.dao;
 
+import bybjerrum.entity.Contestant;
+import bybjerrum.entity.ContestantQuizSession;
 import bybjerrum.entity.Question;
+import bybjerrum.entity.QuizPhase;
 import bybjerrum.entity.QuizSession;
+import io.javalin.http.HttpResponseException;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
 import lombok.RequiredArgsConstructor;
 
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ThreadLocalRandom;
 
 @RequiredArgsConstructor
 public class QuizSessionDAO {
 
+    private static final int ROOM_CODE_COUNT = 10_000;
+    private static final int ROOM_CODE_LOCK = 0x42515A52;
     private final EntityManagerFactory emf;
 
     public QuizSession create(QuizSession quizSession) {
@@ -57,17 +67,44 @@ public class QuizSessionDAO {
         }
     }
 
-    public boolean roomCodeExists(String code) {
+    public ContestantQuizSession createMultiplayerRoom(QuizSession session, Contestant host) {
         try (EntityManager em = emf.createEntityManager()) {
-            Long count = em.createQuery(
-                            "SELECT COUNT(q) FROM QuizSession q WHERE q.roomCode = :code",
-                            Long.class
-                    )
-                    .setParameter("code", code)
-                    .getSingleResult();
+            var transaction = em.getTransaction();
+            transaction.begin();
+            try {
+                // Serialize allocations across application instances using this database.
+                em.createNativeQuery("SELECT 1 FROM pg_advisory_xact_lock(:lock)", Integer.class)
+                        .setParameter("lock", ROOM_CODE_LOCK).getSingleResult();
+                String code = availableRoomCode(em);
+                em.createQuery("UPDATE QuizSession q SET q.roomCode = null WHERE q.roomCode = :code AND q.phase = :finished")
+                        .setParameter("code", code).setParameter("finished", QuizPhase.FINISHED).executeUpdate();
 
-            return count > 0;
+                em.persist(host);
+                session.setHostContestantId(host.getId());
+                session.setRoomCode(code);
+                em.persist(session);
+                var participation = new ContestantQuizSession(host, session);
+                em.persist(participation);
+                transaction.commit();
+                return participation;
+            } catch (RuntimeException e) {
+                if (transaction.isActive()) transaction.rollback();
+                throw e;
+            }
         }
+    }
+
+    private String availableRoomCode(EntityManager em) {
+        var activeCodes = new HashSet<>(em.createQuery(
+                        "SELECT q.roomCode FROM QuizSession q WHERE q.roomCode IS NOT NULL "
+                                + "AND (q.phase IS NULL OR q.phase <> :finished)", String.class)
+                .setParameter("finished", QuizPhase.FINISHED).getResultList());
+        int start = ThreadLocalRandom.current().nextInt(ROOM_CODE_COUNT);
+        for (int i = 0; i < ROOM_CODE_COUNT; i++) {
+            String code = String.format(Locale.ROOT, "%04d", (start + i) % ROOM_CODE_COUNT);
+            if (!activeCodes.contains(code)) return code;
+        }
+        throw new HttpResponseException(503, "No room code available", Map.of("code", "NO_ROOM_CODE_AVAILABLE"));
     }
 
     public QuizSession getByRoomCode(String roomCode) {

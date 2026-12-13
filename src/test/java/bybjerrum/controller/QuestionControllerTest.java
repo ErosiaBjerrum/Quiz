@@ -90,10 +90,10 @@ class QuestionControllerTest {
                         "easy",
                         "Geografi",
                         List.of(
-                                "Oslo",
                                 "Bergen",
                                 "Trondheim",
-                                "Stavanger"
+                                "Stavanger",
+                                "Oslo"
                         ),
                         List.of("Oslo")
                 )
@@ -172,7 +172,9 @@ class QuestionControllerTest {
                                 "Oslo",
                                 "Bergen",
                                 "Trondheim",
-                                "Stavanger"));
+                                "Stavanger"))
+                .body("find { it.text == 'Hvad er Norges hovedstad?' }.answers.id",
+                        everyItem(greaterThanOrEqualTo(1L << 52)));
     }
 
     @Test

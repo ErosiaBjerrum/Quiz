@@ -115,9 +115,13 @@ The backend runs on port `7070` by default for local development. The production
 
 Singleplayer question, answer and status requests and the multiplayer participant list require the `X-Quiz-Token` header. Use the private participation token returned when the player starts or joins a quiz. Room codes let players join the lobby.
 
+Answer IDs are numeric references for the current round. Send an ID from the question the server provided and match feedback against that same list. Its display order can change on a fresh GET. The public question catalog uses its own references. Neither response exposes the database IDs of the answers.
+
 ### Multiplayer WebSocket
 
 The room join response contains `sessionId`, `roomCode` and `participantToken`. Connect to `/ws/quiz/{sessionId}` and send `AUTH:<participantToken>` as the first text message. The server validates the participant before sending `READY` and any room updates. React uses this socket for the lobby roster and question count.
+
+The three setup endpoints (`POST /quizzes`, `POST /quizzes/rooms` and `POST /quizzes/rooms/join`) return JSON for rejected requests, with `status`, `code` and `msg`. Clients can use the stable codes `INVALID_REQUEST`, `NOT_ENOUGH_QUESTIONS`, `INVALID_PLAYER_NAME`, `ROOM_NOT_FOUND`, `ROOM_ALREADY_STARTED`, `PLAYER_NAME_TAKEN` and `ROOM_FULL` to choose their own error messages. If all four-digit codes are reserved by active rooms, room creation returns HTTP 503 with `NO_ROOM_CODE_AVAILABLE`. Reassigning a finished room's code preserves its session, players and scores.
 
 Every server message is a JSON object with `type` and `data`:
 
@@ -129,7 +133,7 @@ Every server message is a JSON object with `type` and `data`:
 |---|---|
 | `READY`, `PARTICIPANTS_UPDATED` | `participants` with the host first, and `canStart` for the room |
 | `CLOCK`, `COUNTDOWN` | `serverTime` in Unix milliseconds, or `seconds` remaining, respectively |
-| `QUESTION` | `question`, `progress: { current, total }`, `serverTime` and `deadline` in Unix milliseconds |
+| `QUESTION` | `question` (including `basePoints`), `progress: { current, total }`, `serverTime` and `deadline` in Unix milliseconds |
 | `ANSWER_RECEIVED` | Empty data. Only the player who sent the accepted answer receives this event |
 | `FEEDBACK` | `correctAnswerId`, the player's own `correct` flag, and `nextAction` (`NEXT_QUESTION`, `SHOW_LEADERBOARD` or `SHOW_RESULT`). Sent after the question ends |
 | `LEADERBOARD` | `progress` and ranked `rows` |
@@ -161,9 +165,23 @@ Response: `201 Created`
 ```json
 {
   "sessionId": 1,
-  "participantToken": "<participantToken>"
+  "participantToken": "<participantToken>",
+  "round": {
+    "question": {
+      "id": 7,
+      "text": "Hvad er Danmarks hovedstad?",
+      "difficulty": "EASY",
+      "basePoints": 2,
+      "answers": [{"id": 4503599627370497, "text": "København"}, {"id": 4503599627370529, "text": "Aarhus"}]
+    },
+    "progress": {"current": 1, "total": 5}
+  }
 }
 ```
+
+`GET /quizzes/{sessionId}/question` returns the same round shape as the `round` field above. It includes the current question and progress set by the server.
+
+`basePoints` is the nominal value for the question's difficulty. The singleplayer screen displays it alongside the difficulty. Actual points earned are calculated separately under the game's scoring rules.
 
 ### Example: Submit an answer
 
@@ -171,11 +189,13 @@ Response: `201 Created`
 
 ```json
 {
-  "answerId": 10
+  "answerId": 4503599627370497
 }
 ```
 
-The response includes whether the answer was correct, the correct answer text, points earned and total score.
+The response includes `correct`, `correctAnswer`, `correctAnswerId`, `pointsEarned`, `totalScore` and `finished`. When `finished` is false, `nextRound` has the same `question` and `progress` shape as the round returned on quiz creation. Each choice in that round contains its ID and text. The correctness information in the response applies to the question just answered.
+
+On the last answer, `finished` is true, `nextRound` is null, and `maxScore` is the maximum score for that quiz. The server prepares the response data in the same transaction that updates the score and progress. React shows feedback first and uses the prepared round or result when the player continues. A five-question quiz uses one creation request and five answer requests. The question and status GET endpoints remain available for authorized clients.
 
 ## User Stories
 
@@ -250,13 +270,15 @@ mvn test
 
 The integration tests use Testcontainers, so Docker must be running. In IntelliJ, the suite can also be run through **Maven → Lifecycle → test**.
 
-The backend currently has 25 automated tests, all passing at the time of the security deployment. The production import endpoint was also manually verified: unauthenticated requests return 401, regular users receive 403, and administrators can import questions successfully (201).
+At the time of the security deployment, all 25 automated tests passed. The production import endpoint was also manually verified with HTTP 401 for unauthenticated requests, 403 for regular users and 201 for administrators.
 
 ## Deployment
 
 The backend is deployed on a DigitalOcean server using Docker Compose. Caddy serves the public HTTPS endpoint and forwards API traffic to the Javalin container. PostgreSQL and the backend container are not directly exposed through published host ports.
 
 GitHub Actions builds and publishes the backend Docker image to Docker Hub. Watchtower checks for updated images every five minutes and recreates the backend container when a new image is available. The `quiz-frontend` repository builds and deploys the React site through its own workflow.
+
+For a local API and database check, `GET /categories` should return HTTP 200. The root path returns HTTP 404. The Dockerfile and repository workflows contain no check against the root path. Verify the server-side Docker Compose, proxy and any external monitors before deployment.
 
 The backend supports production database configuration through the following environment variables:
 
@@ -267,7 +289,7 @@ The backend supports production database configuration through the following env
 | `DB_USERNAME` | Database username |
 | `DB_PASSWORD` | Database password |
 | `CONNECTION_STR` | JDBC connection URL prefix (the application appends `DB_NAME`) |
-| `JWT_SECRET` | JWT signing and verification key |
+| `JWT_SECRET` | JWT signing and verification key, also used to derive stable answer references for each round |
 
 Production uses separate database credentials and a separate, securely generated JWT secret. Production secrets are provided through the server-side `.env` file and Docker Compose. The database is stored on a persistent volume.
 

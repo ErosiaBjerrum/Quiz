@@ -13,5 +13,6 @@ public class CurrentQuestionDTO {
     private Long id;
     private String text;
     private Difficulty difficulty;
+    private int basePoints;
     private List<AnswerResponseDTO> answers;
 }

@@ -8,8 +8,6 @@ import bybjerrum.dao.CategoryDAO;
 import bybjerrum.entity.Category;
 import bybjerrum.entity.Difficulty;
 import bybjerrum.entity.QuizSession;
-import bybjerrum.entity.Question;
-import bybjerrum.mapper.QuestionMapper;
 import io.javalin.http.BadRequestResponse;
 
 import java.util.List;
@@ -28,12 +26,17 @@ public class QuizController {
     private QuizWebSocketController webSocketController;
     private final CategoryDAO categoryDAO;
 
+    private record JoinRequest(String roomCode, String username) {}
+
     public void startQuiz(Context ctx) {
         ContestantQuizSession participant = createSession(ctx, false);
+        QuizSession session = participant.getQuizSession();
+        var firstRound = quizService.getCurrentQuestion(session.getId(), participant.getParticipantToken());
 
         ctx.header("Cache-Control", "no-store").status(201).json(Map.of(
-                "sessionId", participant.getQuizSession().getId(),
-                "participantToken", participant.getParticipantToken()
+                "sessionId", session.getId(),
+                "participantToken", participant.getParticipantToken(),
+                "round", firstRound
         ));
     }
 
@@ -49,13 +52,8 @@ public class QuizController {
     }
 
     public void joinMultiplayerRoom(Context ctx) {
-
-        Map<String, String> request = ctx.bodyAsClass(Map.class);
-
-        String roomCode = request.get("roomCode");
-        String username = request.get("username");
-
-        QuizWebSocketController.RoomJoin join = webSocketController.prepareRoomJoin(roomCode, username);
+        JoinRequest request = readSetupRequest(ctx, JoinRequest.class);
+        QuizWebSocketController.RoomJoin join = webSocketController.prepareRoomJoin(request.roomCode(), request.username());
         ctx.header("Cache-Control", "no-store").status(200).json(join);
     }
 
@@ -63,12 +61,9 @@ public class QuizController {
 
         int sessionId = Integer.parseInt(ctx.pathParam("sessionId"));
 
-        Question question = quizService.getCurrentQuestion(sessionId, ctx.header(PARTICIPANT_TOKEN_HEADER));
+        var round = quizService.getCurrentQuestion(sessionId, ctx.header(PARTICIPANT_TOKEN_HEADER));
 
-        CurrentQuestionDTO response =
-                QuestionMapper.toCurrentQuestionDTO(question);
-
-        ctx.header("Cache-Control", "no-store").json(response);
+        ctx.header("Cache-Control", "no-store").json(round);
     }
 
     public void submitAnswer(Context ctx) {
@@ -111,12 +106,7 @@ public class QuizController {
     }
 
     private ContestantQuizSession createSession(Context ctx, boolean multiplayer) {
-        StartQuizRequestDTO request;
-        try {
-            request = ctx.bodyAsClass(StartQuizRequestDTO.class);
-        } catch (Exception e) {
-            throw new IllegalArgumentException("Invalid quiz settings", e);
-        }
+        StartQuizRequestDTO request = readSetupRequest(ctx, StartQuizRequestDTO.class);
         String username = request.getUsername();
         int count = request.getNumberOfQuestions();
         if (request.getDifficulties() == null && request.getCategoryIds() == null) {
@@ -132,6 +122,14 @@ public class QuizController {
         return multiplayer
                 ? quizService.createMultiplayerRoomWithFilters(username, count, difficulties, categories, request.getScoringMode())
                 : quizService.startQuizWithFilters(username, count, difficulties, categories);
+    }
+
+    private <T> T readSetupRequest(Context ctx, Class<T> type) {
+        try {
+            return Objects.requireNonNull(ctx.bodyAsClass(type));
+        } catch (Exception e) {
+            throw new BadRequestResponse("Invalid quiz request");
+        }
     }
 
     private <T> List<T> readFilter(List<T> values, String field) {

@@ -8,6 +8,7 @@ import bybjerrum.dao.CategoryDAO;
 import bybjerrum.entity.Category;
 import bybjerrum.entity.Difficulty;
 import bybjerrum.entity.QuizSession;
+import bybjerrum.security.AuthSessions;
 import io.javalin.http.BadRequestResponse;
 
 import java.util.List;
@@ -25,6 +26,7 @@ public class QuizController {
     @Setter
     private QuizWebSocketController webSocketController;
     private final CategoryDAO categoryDAO;
+    private final AuthSessions sessions;
 
     private record JoinRequest(String roomCode, String username) {}
 
@@ -53,7 +55,9 @@ public class QuizController {
 
     public void joinMultiplayerRoom(Context ctx) {
         JoinRequest request = readSetupRequest(ctx, JoinRequest.class);
-        QuizWebSocketController.RoomJoin join = webSocketController.prepareRoomJoin(request.roomCode(), request.username());
+        var user = ctx.header("Authorization") == null ? null : sessions.requireUser(ctx);
+        String name = user == null ? request.username() : user.getDisplayName();
+        QuizWebSocketController.RoomJoin join = webSocketController.prepareRoomJoin(request.roomCode(), name, user != null);
         ctx.header("Cache-Control", "no-store").status(200).json(join);
     }
 
@@ -107,7 +111,8 @@ public class QuizController {
 
     private ContestantQuizSession createSession(Context ctx, boolean multiplayer) {
         StartQuizRequestDTO request = readSetupRequest(ctx, StartQuizRequestDTO.class);
-        String username = request.getUsername();
+        String username = ctx.header("Authorization") == null
+                ? request.getUsername() : sessions.requireUser(ctx).getDisplayName();
         int count = request.getNumberOfQuestions();
         if (request.getDifficulties() == null && request.getCategoryIds() == null) {
             throw new BadRequestResponse("At least one filter list is required");

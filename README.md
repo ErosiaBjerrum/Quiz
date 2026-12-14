@@ -58,11 +58,15 @@ Multiplayer uses WebSockets to send questions, results and room updates to conne
 
 **Authentication**
 
-Users can register and log in. Passwords are hashed with BCrypt. Login returns a JWT signed using HMAC-SHA256 that is valid for two hours. The signing key is supplied through the `JWT_SECRET` environment variable rather than hardcoded in the application. The quiz endpoints are currently public.
+Registration signs the user in immediately. Email addresses are trimmed and lowercased before lookup and have a database uniqueness constraint. Passwords are hashed with BCrypt and rejected if their UTF-8 encoding exceeds 72 bytes. The backend tracks up to five failed attempts in a rolling 15-minute window for each client address and normalized email pair. This limit is temporary and lives in the Java process.
+
+BornQuiz issues a 15-minute HMAC-SHA256 access JWT tied to a server-side session. React holds the JWT in memory. An HttpOnly refresh cookie lets the browser restore a session at startup or renew it before quiz setup when the JWT is about to expire. A 401 from quiz setup also triggers one renewal attempt. Renewal rotates the refresh secret and slides the 30-day inactivity deadline up to the 90-day absolute limit. PostgreSQL stores the token hash. Logout removes the current session and invalidates its access JWTs immediately. The same session service can later issue a BornQuiz session after Google authentication.
+
+Quiz setup accepts an optional access JWT. For signed-in players the backend reads the display name from the account. Multiplayer appends a numbered suffix when that name is already in use, with a limit of 15 characters. Guests still submit their own names. Quiz participation keeps its separate participant tokens.
 
 **Role-based access control**
 
-Registered accounts have either the `USER` or `ADMIN` role. New accounts receive `USER` by default, and registration requests cannot assign administrator privileges. Administrator privileges are assigned directly in the database. The question import endpoint requires a valid JWT and an existing account with the `ADMIN` role. Requests with missing or invalid authentication receive 401; authenticated non-administrators receive 403.
+Registered accounts have either the `USER` or `ADMIN` role. New accounts receive `USER` by default, and registration requests cannot assign administrator privileges. An authorized database operator assigns the role to a known account. The question import endpoint checks the active session and the account's current role. Missing or invalid authentication receives 401. Authenticated non-administrators receive 403.
 
 **Secret management**
 
@@ -89,12 +93,13 @@ The main relationships are shown below.
 - **QuizSession:** Stores the selected questions, current question index, quiz phase and optional multiplayer room code.
 - **Contestant:** A player name.
 - **ContestantQuizSession:** Connects players to a quiz session and stores their score, answer status and participant token.
-- **User:** A registered account with a username, BCrypt password hash and role (`USER` or `ADMIN`).
+- **User:** An internal account ID, unique normalized email, display name, creation date, role, optional BCrypt password hash and optional unique Google subject.
+- **RefreshSession:** A browser session linked to the account, with a UUID, SHA-256 hash of the current refresh secret, creation time and expiration time.
 
 
 ## API Documentation
 
-The backend runs on port `7070` by default for local development. The production API is available at `https://quiz.bybjerrum.dk` over HTTPS.
+The backend runs on port `7070` by default for local development. The production frontend is configured to call `https://quizapi.bybjerrum.dk` and `wss://quizapi.bybjerrum.dk`.
 
 
 | Method | Endpoint | Purpose |
@@ -109,9 +114,13 @@ The backend runs on port `7070` by default for local development. The production
 | POST | `/quizzes/rooms` | Create a multiplayer room |
 | POST | `/quizzes/rooms/join` | Join a multiplayer room |
 | GET | `/quizzes/rooms/{sessionId}/participants` | Get the room's players |
-| POST | `/auth/register` | Register a user |
-| POST | `/auth/login` | Log in and receive a JWT |
-| GET | `/auth/me` | Check a JWT and get the user ID |
+| POST | `/auth/register` | Accepts `email`, `displayName`, `password` and `passwordConfirmation`. Returns 201 with `{ user, token }` and a refresh cookie. |
+| POST | `/auth/login` | Accepts `email` and `password`. Returns 200 with `{ user, token }` and a refresh cookie. |
+| POST | `/auth/refresh` | Accepts the refresh cookie. Returns 200 with `{ user, token }` and a rotated cookie, or 401 for an invalid session. |
+| POST | `/auth/logout` | Revokes the session identified by the cookie, clears the cookie and returns 204. |
+| GET | `/auth/me` | Requires an active bearer access token and returns `{ id, email, displayName }`. |
+
+Send `X-BornQuiz-Auth: 1` on all four auth POSTs. Browser calls use `credentials: "include"`. The backend accepts only the configured frontend origin when an Origin header is present. The host-only cookie uses `Path=/auth`, `HttpOnly`, `SameSite=Strict` and a persistent `Max-Age`. The deployed cookie also uses `Secure`. Local development uses `http://localhost:5173` and `http://localhost:7070`. Production uses `https://quiz.bybjerrum.dk` with the HTTPS API on the same site. The POST header and exact CORS origin protect cookie endpoints from cross-site requests.
 
 Singleplayer question, answer and status requests and the multiplayer participant list require the `X-Quiz-Token` header. Use the private participation token returned when the player starts or joins a quiz. Room codes let players join the lobby.
 
@@ -250,17 +259,17 @@ To check the local API and database connection, request `http://localhost:7070/c
 When starting with an empty database, questions must be imported before a quiz can be played:
 
 1. Register a user through `POST /auth/register`.
-2. In the local database, grant administrator privileges to the registered account. Replace `YOUR_USERNAME` with the account name:
+2. Verify the account through its authenticated response. As an authorized operator, grant the role to that account in the local database using its exact normalized email:
 
    ```sql
-   UPDATE app_users SET role = 'ADMIN' WHERE username = 'YOUR_USERNAME';
+   UPDATE app_users SET role = 'ADMIN' WHERE email = 'your-admin@example.test';
    ```
 
 3. Log in through `POST /auth/login` to obtain a JWT.
 4. Verify the token through `GET /auth/me` using the `Authorization: Bearer <token>` header.
 5. Import questions through `POST /questions/import` using the same authorization header.
 
-The repository includes `test.http` with production login and question import requests. Replace placeholders only when running the requests, and do not commit real passwords or JWTs.
+Use `security.http` for local authentication examples. Replace placeholders only when running requests and keep real passwords and JWTs out of commits.
 
 ### Run the tests
 
@@ -270,11 +279,11 @@ mvn test
 
 The integration tests use Testcontainers, so Docker must be running. In IntelliJ, the suite can also be run through **Maven → Lifecycle → test**.
 
-At the time of the security deployment, all 25 automated tests passed. The production import endpoint was also manually verified with HTTP 401 for unauthenticated requests, 403 for regular users and 201 for administrators.
+The 6A integration tests use a controlled clock for access-token expiry, refresh rotation, inactivity and absolute session expiry. Existing question import tests exercise authorization with the session-bound access tokens.
 
 ## Deployment
 
-The backend is deployed on a DigitalOcean server using Docker Compose. Caddy serves the public HTTPS endpoint and forwards API traffic to the Javalin container. PostgreSQL and the backend container are not directly exposed through published host ports.
+The backend is deployed on a DigitalOcean server using Docker Compose. Caddy serves the public HTTPS endpoint and forwards API traffic to the Javalin container. PostgreSQL and the backend container are not directly exposed through published host ports. The deployed login limiter relies on Caddy supplying a trustworthy `X-Forwarded-For` and on direct backend access remaining closed.
 
 GitHub Actions builds and publishes the backend Docker image to Docker Hub. Watchtower checks for updated images every five minutes and recreates the backend container when a new image is available. The `quiz-frontend` repository builds and deploys the React site through its own workflow.
 
@@ -293,6 +302,8 @@ The backend supports production database configuration through the following env
 
 Production uses separate database credentials and a separate, securely generated JWT secret. Production secrets are provided through the server-side `.env` file and Docker Compose. The database is stored on a persistent volume.
 
-For the role-based access control update, a database backup was created before adding the `role` column with `USER` as its default and assigning `ADMIN` to the designated administrator. Existing databases without the role column must be migrated before deploying this version.
+Before deploying 6A, back up the database and rehearse the account-schema transition on a separate copy. A legacy `app_users` table has a required unique username and requires an explicit migration. The new schema requires email, display name and creation time, allows a nullable password hash and adds the optional unique Google subject and the refresh-session table. Verify the designated administrator can log in and import questions, and preserve quiz questions, categories and results throughout the transition. A fresh isolated local database can use Hibernate's generated schema. Legacy local test accounts do not require migration.
+
+Verify the two production origins, cookie attributes, credentialed CORS, the forwarded client address and refresh-cookie behavior through Caddy before releasing. Coordinate the database transition with image deployment because the existing backend and frontend use the old account contract. Old access tokens lack a session ID and require a new login. Expired sessions are rejected immediately. Operational cleanup of expired rows remains a database maintenance task.
 
 Administrative question imports are performed through authenticated HTTP requests rather than a dedicated admin frontend.

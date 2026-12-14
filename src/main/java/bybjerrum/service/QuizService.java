@@ -213,11 +213,15 @@ public class QuizService {
     }
 
     public QuizSession requireJoinableRoom(String roomCode, String username) {
+        return requireJoinableRoom(roomCode, username, false);
+    }
+
+    public QuizSession requireJoinableRoom(String roomCode, String username, boolean registered) {
         QuizSession session = quizSessionDAO.getByRoomCode(roomCode);
         if (session == null) {
             throw new NotFoundResponse("Room not found", Map.of("code", "ROOM_NOT_FOUND"));
         }
-        requireJoinableRoom(session, validateMultiplayerName(username));
+        requireJoinableRoom(session, validateMultiplayerName(username), registered);
         return session;
     }
 
@@ -234,29 +238,42 @@ public class QuizService {
         return name;
     }
 
-    private void requireJoinableRoom(QuizSession session, String username) {
+    private String requireJoinableRoom(QuizSession session, String username, boolean registered) {
         if (session.getPhase() != QuizPhase.LOBBY) {
             throw new BadRequestResponse("Quiz has already started", Map.of("code", "ROOM_ALREADY_STARTED"));
         }
 
         List<ContestantQuizSession> participants =
                 contestantQuizSessionDAO.getAllBySessionId(session.getId());
-        boolean usernameTaken = participants.stream()
-                .anyMatch(p -> trimMultiplayerName(p.getContestant().getUsername()).equalsIgnoreCase(username));
+        List<String> names = participants.stream().map(p -> trimMultiplayerName(p.getContestant().getUsername())).toList();
 
-        if (usernameTaken) {
+        if (!registered && nameTaken(names, username)) {
             throw new BadRequestResponse("Spillernavnet er allerede i brug i rummet.", Map.of("code", "PLAYER_NAME_TAKEN"));
         }
 
         if (participants.size() >= MAX_PLAYERS) {
             throw new BadRequestResponse("Room is full", Map.of("code", "ROOM_FULL"));
         }
+        String availableName = username;
+        for (int number = 2; nameTaken(names, availableName); number++) {
+            String suffix = " (" + number + ")";
+            int length = Math.min(username.codePointCount(0, username.length()), 15 - suffix.length());
+            availableName = username.substring(0, username.offsetByCodePoints(0, length)).stripTrailing() + suffix;
+        }
+        return availableName;
+    }
+
+    private boolean nameTaken(List<String> names, String candidate) {
+        return names.stream().anyMatch(candidate::equalsIgnoreCase);
     }
 
     public ContestantQuizSession joinMultiplayerRoom(int sessionId, String username, String participantToken) {
-        String name = validateMultiplayerName(username);
+        return joinMultiplayerRoom(sessionId, username, participantToken, false);
+    }
+
+    public ContestantQuizSession joinMultiplayerRoom(int sessionId, String username, String participantToken, boolean registered) {
         QuizSession session = getMultiplayerRoom(sessionId);
-        requireJoinableRoom(session, name);
+        String name = requireJoinableRoom(session, validateMultiplayerName(username), registered);
         Contestant contestant = new Contestant(name);
         contestantDAO.create(contestant);
 

@@ -1,96 +1,177 @@
-
 package bybjerrum.controller;
 
 import bybjerrum.dao.UserDAO;
+import bybjerrum.dto.LoginRequestDTO;
 import bybjerrum.dto.RegisterRequestDTO;
 import bybjerrum.entity.User;
-import bybjerrum.dto.LoginRequestDTO;
-import bybjerrum.security.TokenService;
-import com.auth0.jwt.exceptions.JWTVerificationException;
-import io.javalin.http.Context;
+import bybjerrum.security.AuthSessions;
+import bybjerrum.security.LoginAttempts;
 import io.javalin.http.BadRequestResponse;
-import io.javalin.http.UnauthorizedResponse;
-import lombok.RequiredArgsConstructor;
+import io.javalin.http.Context;
+import io.javalin.http.ForbiddenResponse;
+import io.javalin.http.HttpResponseException;
+import org.hibernate.exception.ConstraintViolationException;
+import org.mindrot.jbcrypt.BCrypt;
 
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 
-@RequiredArgsConstructor
 public class SecurityController {
+    private static final String COOKIE = "bornquiz_refresh";
+    private static final String LOCAL_ORIGIN = "http://localhost:5173";
+    private static final String PRODUCTION_ORIGIN = "https://quiz.bybjerrum.dk";
+    private static final Pattern EMAIL = Pattern.compile(
+            "[a-z0-9!#$%&'*+/=?^_\u0060{|}~-]+(?:\\.[a-z0-9!#$%&'*+/=?^_\u0060{|}~-]+)*"
+                    + "@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+");
+    private static final String DUMMY_HASH = BCrypt.hashpw("dummy-password", BCrypt.gensalt(10));
 
-    private final UserDAO userDAO;
-    private final TokenService tokenService;
+    private final UserDAO users;
+    private final AuthSessions sessions;
+    private final LoginAttempts attempts;
+    private final Clock clock;
+    private final boolean deployed;
+
+    public SecurityController(UserDAO users, AuthSessions sessions, Clock clock, boolean deployed) {
+        this.users = users;
+        this.sessions = sessions;
+        this.attempts = new LoginAttempts(clock);
+        this.clock = clock;
+        this.deployed = deployed;
+    }
+
+    public List<String> allowedOrigins() {
+        return List.of(deployed ? PRODUCTION_ORIGIN : LOCAL_ORIGIN);
+    }
 
     public void register(Context ctx) {
+        requireAuthRequest(ctx);
+        RegisterRequestDTO request = readBody(ctx, RegisterRequestDTO.class);
+        String email = normalizeEmail(request.getEmail());
+        if (!validEmail(email)) throw new BadRequestResponse("Indtast en gyldig e-mailadresse.");
 
-        RegisterRequestDTO request;
-
-        try {
-            request = ctx.bodyAsClass(RegisterRequestDTO.class);
-        } catch (Exception e) {
-            throw new BadRequestResponse("Invalid registration data");
+        String name = request.getDisplayName() == null ? "" : request.getDisplayName().replaceAll("(?U)^\\s+|\\s+$", "");
+        if (name.isEmpty() || name.codePointCount(0, name.length()) > 15) {
+            throw new BadRequestResponse("Visningsnavnet skal være mellem 1 og 15 tegn.");
+        }
+        String password = request.getPassword();
+        if (password == null || password.codePointCount(0, password.length()) < 8) {
+            throw new BadRequestResponse("Adgangskoden skal have mindst 8 tegn.");
+        }
+        if (!fitsBcrypt(password)) throw new BadRequestResponse("Adgangskoden må fylde højst 72 byte.");
+        if (!password.equals(request.getPasswordConfirmation())) {
+            throw new BadRequestResponse("Adgangskoderne skal være ens.");
         }
 
-        validateCredentials(request.getUsername(), request.getPassword());
-
-        User user = userDAO.createUser(
-                request.getUsername().trim(),
-                request.getPassword()
-        );
-
-        ctx.status(201).json(Map.of(
-                "id", user.getId(),
-                "username", user.getUsername()
-        ));
+        User user;
+        try {
+            user = users.createUser(email, name, password);
+        } catch (RuntimeException e) {
+            for (Throwable cause = e; cause != null; cause = cause.getCause()) {
+                if (cause instanceof ConstraintViolationException violation
+                        && "uq_app_users_email".equalsIgnoreCase(violation.getConstraintName())) {
+                    throw new HttpResponseException(409, "Kontoen kunne ikke oprettes med de angivne oplysninger.", Map.of());
+                }
+            }
+            throw e;
+        }
+        startSession(ctx, user, 201);
     }
 
     public void login(Context ctx) {
-
-        LoginRequestDTO request =
-                ctx.bodyAsClass(LoginRequestDTO.class);
-
-        validateCredentials(request.getUsername(), request.getPassword());
-
-        User user = userDAO.findByUsername(request.getUsername().trim());
-
-        if (user == null || !user.verifyPassword(request.getPassword())) {
-            throw new UnauthorizedResponse("Invalid username or password");
+        requireAuthRequest(ctx);
+        LoginRequestDTO request = readBody(ctx, LoginRequestDTO.class);
+        String email = normalizeEmail(request.getEmail());
+        String password = request.getPassword();
+        if (!validEmail(email) || password == null || password.isEmpty() || !fitsBcrypt(password)) {
+            throw new BadRequestResponse("Indtast en gyldig e-mailadresse og adgangskode.");
         }
 
-        String token = tokenService.generateToken(user.getId());
+        User user = attempts.authenticate(clientAddress(ctx), email, () -> {
+            User account = users.findByEmail(email);
+            String hash = account == null ? null : account.getPasswordHash();
+            boolean matches = BCrypt.checkpw(password, hash == null ? DUMMY_HASH : hash);
+            return hash != null && matches ? account : null;
+        });
+        startSession(ctx, user, 200);
+    }
 
-        ctx.json(Map.of(
-                "id", user.getId(),
-                "username", user.getUsername(),
-                "token", token
-        ));
+    public void refresh(Context ctx) {
+        requireAuthRequest(ctx);
+        respondWithLogin(ctx, sessions.refresh(ctx.cookie(COOKIE)), 200);
+    }
+
+    public void logout(Context ctx) {
+        requireAuthRequest(ctx);
+        sessions.logout(ctx.cookie(COOKIE));
+        setCookie(ctx, "", 0);
+        ctx.status(204);
     }
 
     public void getCurrentUser(Context ctx) {
+        ctx.header("Cache-Control", "no-store").json(account(sessions.requireUser(ctx)));
+    }
 
-        String authHeader = ctx.header("Authorization");
+    private void startSession(Context ctx, User user, int status) {
+        AuthSessions.Login login = sessions.start(user);
+        sessions.logout(ctx.cookie(COOKIE));
+        respondWithLogin(ctx, login, status);
+    }
 
-        if (authHeader == null || !authHeader.startsWith("Bearer ")) {
-            throw new UnauthorizedResponse("Missing or invalid token");
+    private void respondWithLogin(Context ctx, AuthSessions.Login login, int status) {
+        long seconds = Math.max(0, Duration.between(clock.instant(), login.expiresAt()).toSeconds());
+        setCookie(ctx, login.refreshToken(), seconds);
+        ctx.status(status).json(Map.of("user", account(login.user()), "token", login.accessToken()));
+    }
+
+    private static Map<String, Object> account(User user) {
+        return Map.of("id", user.getId(), "email", user.getEmail(), "displayName", user.getDisplayName());
+    }
+
+    private void setCookie(Context ctx, String token, long maxAge) {
+        ctx.header("Set-Cookie", COOKIE + "=" + token + "; Path=/auth; HttpOnly; SameSite=Strict; Max-Age="
+                + maxAge + (deployed ? "; Secure" : ""));
+    }
+
+    private void requireAuthRequest(Context ctx) {
+        ctx.header("Cache-Control", "no-store");
+        String origin = ctx.header("Origin");
+        if (!"1".equals(ctx.header("X-BornQuiz-Auth")) || (origin != null && !allowedOrigins().contains(origin))) {
+            throw new ForbiddenResponse("Anmodningen kommer fra en ukendt afsender.");
         }
+    }
 
-        String token = authHeader.substring(7);
+    private String clientAddress(Context ctx) {
+        // The deployed backend is reachable only through Caddy, which supplies the forwarding header.
+        String forwarded = deployed ? ctx.header("X-Forwarded-For") : null;
+        if (forwarded == null) return ctx.ip();
+        String address = forwarded.substring(forwarded.lastIndexOf(',') + 1).strip();
+        return address.matches("[0-9a-fA-F:.]{3,45}") ? address : ctx.ip();
+    }
 
-        Long userId;
-
+    private static <T> T readBody(Context ctx, Class<T> type) {
         try {
-            userId = tokenService.verifyToken(token);
-        } catch (JWTVerificationException | NumberFormatException e) {
-            throw new UnauthorizedResponse("Invalid or expired token");
+            T request = ctx.bodyAsClass(type);
+            if (request != null) return request;
+        } catch (RuntimeException e) {
+            throw new BadRequestResponse("Ugyldige formularoplysninger.");
         }
-
-        ctx.json(Map.of("userId", userId));
+        throw new BadRequestResponse("Ugyldige formularoplysninger.");
     }
 
-    private void validateCredentials(String username, String password) {
-        if (username == null || username.isBlank() ||
-                password == null || password.isBlank()) {
-            throw new BadRequestResponse("Username and password are required");
-        }
+    private static String normalizeEmail(String email) {
+        return email == null ? "" : email.strip().toLowerCase(Locale.ROOT);
     }
 
+    private static boolean validEmail(String email) {
+        return email.length() <= 254 && email.indexOf('@') <= 64 && EMAIL.matcher(email).matches();
+    }
+
+    private static boolean fitsBcrypt(String password) {
+        return password.getBytes(StandardCharsets.UTF_8).length <= 72;
+    }
 }

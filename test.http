@@ -1,12 +1,16 @@
-### Production login
-POST https://quiz.bybjerrum.dk/auth/login
+@api = https://quizapi.bybjerrum.dk
+
+### Production login. Use private HTTP client variables for credentials.
+POST {{api}}/auth/login
+Accept: application/json
 Content-Type: application/json
+X-BornQuiz-Auth: 1
 
 {
-  "username": "Anders",
-  "password": "YOUR_PASSWORD"
+  "email": "{{adminEmail}}",
+  "password": "{{adminPassword}}"
 }
 
-### Import questions into production database
-POST https://quiz.bybjerrum.dk/questions/import
-Authorization: Bearer YOUR_JWT_TOKEN
+### Import questions into production after deployment approval
+POST {{api}}/questions/import
+Authorization: Bearer {{adminAccessToken}}

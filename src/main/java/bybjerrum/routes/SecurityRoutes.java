@@ -14,6 +14,8 @@ public class SecurityRoutes {
 
                 post("register", controller::register);
                 post("login", controller::login);
+                post("refresh", controller::refresh);
+                post("logout", controller::logout);
                 get("me", controller::getCurrentUser);
             });
         };

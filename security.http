@@ -1,40 +1,45 @@
-### Registrér en ny bruger
-POST http://localhost:7070/auth/register
+@api = http://localhost:7070
+@accessToken = REPLACE_WITH_LOCAL_ACCESS_TOKEN
+
+### Registrér en bruger og start loginsessionen
+POST {{api}}/auth/register
+Accept: application/json
 Content-Type: application/json
+X-BornQuiz-Auth: 1
 
 {
-  "username": "Testbruger",
-  "password": "familie123"
+  "email": "quizspiller@example.test",
+  "displayName": "Quizspiller",
+  "password": "local-test-password",
+  "passwordConfirmation": "local-test-password"
 }
 
-### Log ind med korrekt adgangskode
-POST http://localhost:7070/auth/login
+### Log ind
+POST {{api}}/auth/login
+Accept: application/json
 Content-Type: application/json
+X-BornQuiz-Auth: 1
 
 {
-  "username": "Testbruger",
-  "password": "familie123"
+  "email": "quizspiller@example.test",
+  "password": "local-test-password"
 }
 
-### Log ind med forkert adgangskode
-POST http://localhost:7070/auth/login
-Content-Type: application/json
+### Hent kontoen med access-tokenet fra registrering, login eller refresh
+GET {{api}}/auth/me
+Authorization: Bearer {{accessToken}}
 
-{
-  "username": "Testbruger",
-  "password": "forkert123"
-}
+### Rotér refresh-tokenet fra HTTP-klientens cookie-jar
+POST {{api}}/auth/refresh
+X-BornQuiz-Auth: 1
 
-### Forsøg at tilgå et beskyttet endpoint uden login
-GET http://localhost:7070/auth/me
+### Afslut sessionen fra HTTP-klientens cookie-jar
+POST {{api}}/auth/logout
+X-BornQuiz-Auth: 1
 
-### Hent brugeroplysninger med gyldigt JWT
-GET http://localhost:7070/auth/me
-Authorization: Bearer <YOUR_JWT_TOKEN>
-
-### Import questions from OpenTDB
-POST http://localhost:7070/questions/import
-Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIiwiaWF0IjoxNzkzMzUyNDk2LCJleHAiOjE3OTMzNTk2OTZ9.Zc6bxOJ7VLuVL_mRV8ubuKAzE7xC43EcyGWFhxqIiME
+### Importér spørgsmål som administrator i den lokale database
+POST {{api}}/questions/import
+Authorization: Bearer {{accessToken}}
 Content-Type: application/json
 
 {

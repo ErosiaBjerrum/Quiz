@@ -7,20 +7,30 @@ import lombok.NoArgsConstructor;
 import lombok.Setter;
 import org.mindrot.jbcrypt.BCrypt;
 
+import java.time.Instant;
+
 @Entity
 @Getter
 @NoArgsConstructor
-@Table(name = "app_users")
+@Table(name = "app_users", uniqueConstraints = @UniqueConstraint(name = "uq_app_users_email", columnNames = "email"))
 public class User {
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    @Column(nullable = false, unique = true)
-    private String username;
+    @Column(nullable = false, length = 254)
+    private String email;
 
     @Column(nullable = false)
+    private String displayName;
+
+    @Column(nullable = false)
+    private Instant createdAt = Instant.now();
+
+    @Column(unique = true)
+    private String googleSubject;
+
     private String passwordHash;
 
     @Enumerated(EnumType.STRING)
@@ -29,16 +39,17 @@ public class User {
 
     // Hashes the password before saving it,
     // so the original password is never stored in the database.
-    public User(String username, String password) {
-        this.username = username;
+    public User(String email, String displayName, String password) {
+        this.email = email;
+        this.displayName = displayName;
         this.passwordHash = BCrypt.hashpw(
                 password,
-                BCrypt.gensalt()
+                BCrypt.gensalt(10)
         );
     }
 
     public boolean verifyPassword(String password) {
-        return BCrypt.checkpw(password, passwordHash);
+        return passwordHash != null && BCrypt.checkpw(password, passwordHash);
     }
 
 }

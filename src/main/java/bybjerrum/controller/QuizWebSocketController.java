@@ -52,7 +52,7 @@ public class QuizWebSocketController {
     private final Set<Integer> leaderboardRooms = ConcurrentHashMap.newKeySet();
 
     private record RoomConnection(int sessionId, String participantToken) {}
-    private record PendingJoin(int sessionId, String username) {}
+    private record PendingJoin(int sessionId, String username, boolean registered) {}
     public record RoomJoin(int sessionId, String roomCode, String participantToken) {}
     private record QuestionTimer(long startedAtNanos, ScheduledFuture<?> task) {}
     private record Progress(int current, int total) {}
@@ -64,9 +64,13 @@ public class QuizWebSocketController {
     }
 
     public RoomJoin prepareRoomJoin(String roomCode, String username) {
-        QuizSession session = quizService.requireJoinableRoom(roomCode, username);
+        return prepareRoomJoin(roomCode, username, false);
+    }
+
+    public RoomJoin prepareRoomJoin(String roomCode, String username, boolean registered) {
+        QuizSession session = quizService.requireJoinableRoom(roomCode, username, registered);
         String participantToken = UUID.randomUUID().toString();
-        pendingJoins.put(participantToken, new PendingJoin(session.getId(), username));
+        pendingJoins.put(participantToken, new PendingJoin(session.getId(), username, registered));
         timer.schedule(() -> pendingJoins.remove(participantToken), JOIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         return new RoomJoin(session.getId(), session.getRoomCode(), participantToken);
     }
@@ -174,7 +178,7 @@ public class QuizWebSocketController {
                     ctx.closeSession(1008, "Room access denied");
                     return;
                 }
-                quizService.joinMultiplayerRoom(sessionId, pending.username(), participantToken);
+                quizService.joinMultiplayerRoom(sessionId, pending.username(), participantToken, pending.registered());
             } else if (quizService.requireRoomParticipant(sessionId, participantToken).getQuizSession().isFinished()) {
                 ctx.closeSession(1008, "Quiz has ended");
                 return;

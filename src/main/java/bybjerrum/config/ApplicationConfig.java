@@ -23,12 +23,12 @@ import bybjerrum.entity.User;
 import bybjerrum.controller.CategoryController;
 import bybjerrum.routes.CategoryRoutes;
 import io.javalin.http.ForbiddenResponse;
-import com.auth0.jwt.exceptions.JWTVerificationException;
+import bybjerrum.security.AuthSessions;
 import io.javalin.Javalin;
-import io.javalin.http.UnauthorizedResponse;
 import jakarta.persistence.EntityManagerFactory;
 
 import java.util.Map;
+import java.time.Clock;
 
 public class ApplicationConfig {
 
@@ -51,10 +51,15 @@ public class ApplicationConfig {
             QuestionProvider questionProvider,
             TokenService tokenService
     ) {
+        return createApp(emf, questionProvider, tokenService, Clock.systemUTC(), System.getenv("DEPLOYED") != null);
+    }
+
+    public Javalin createApp(EntityManagerFactory emf, QuestionProvider questionProvider, TokenService tokenService,
+                             Clock clock, boolean deployed) {
         QuestionDAO questionDAO = new QuestionDAO(emf);
         UserDAO userDAO = new UserDAO(emf);
-        SecurityController securityController =
-                new SecurityController(userDAO, tokenService);
+        AuthSessions sessions = new AuthSessions(emf, tokenService, clock);
+        SecurityController securityController = new SecurityController(userDAO, sessions, clock, deployed);
         CategoryDAO categoryDAO = new CategoryDAO(emf);
         CategoryController categoryController =
                 new CategoryController(categoryDAO);
@@ -75,7 +80,7 @@ public class ApplicationConfig {
         );
 
         QuizController quizController =
-                new QuizController(quizService, categoryDAO);
+                new QuizController(quizService, categoryDAO, sessions);
 
         QuestionImportService questionImportService =
                 new QuestionImportService(
@@ -97,10 +102,8 @@ public class ApplicationConfig {
 
             config.bundledPlugins.enableCors(cors -> {
                 cors.addRule(rule -> {
-                    rule.allowHost(
-                            "http://localhost:5173",
-                            "https://quiz.bybjerrum.dk"
-                    );
+                    rule.allowHost(securityController.allowedOrigins().getFirst());
+                    rule.allowCredentials = true;
                 });
             });
 
@@ -135,27 +138,7 @@ public class ApplicationConfig {
         });
 
         app.before("/questions/import", ctx -> {
-            String authHeader = ctx.header("Authorization");
-
-            if (authHeader == null || !authHeader.startsWith("Bearer ")) {
-                throw new UnauthorizedResponse("Missing or invalid token");
-            }
-
-            String token = authHeader.substring(7);
-            Long userId;
-
-            try {
-                userId = tokenService.verifyToken(token);
-            } catch (JWTVerificationException | NumberFormatException e) {
-                throw new UnauthorizedResponse("Invalid or expired token");
-            }
-
-            User user = userDAO.findById(userId);
-
-            if (user == null) {
-                throw new UnauthorizedResponse("User not found");
-            }
-
+            User user = sessions.requireUser(ctx);
             if (user.getRole() != Role.ADMIN) {
                 throw new ForbiddenResponse("Administrator access required");
             }

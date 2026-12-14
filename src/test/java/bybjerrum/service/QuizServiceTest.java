@@ -26,6 +26,22 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class QuizServiceTest {
 
+    @Test
+    void registeredNamesAreNumberedWithinFifteenCharacters() {
+        String displayName = "PeterLangtNavnX";
+        var host = quizService.createMultiplayerRoomWithFilters(
+                displayName, 5, List.of(Difficulty.EASY), List.of(), null);
+        int id = host.getQuizSession().getId();
+        var second = quizService.joinMultiplayerRoom(id, "peterlangtnavnx", UUID.randomUUID().toString(), true);
+        var third = quizService.joinMultiplayerRoom(id, displayName, UUID.randomUUID().toString(), true);
+
+        assertEquals(displayName, host.getContestant().getUsername());
+        assertEquals("peterlangtn (2)", second.getContestant().getUsername());
+        assertEquals("PeterLangtN (3)", third.getContestant().getUsername());
+        assertThrows(HttpResponseException.class,
+                () -> quizService.joinMultiplayerRoom(id, displayName, UUID.randomUUID().toString()));
+    }
+
     private QuizService quizService;
     private ContestantQuizSessionDAO participationDAO;
     private QuizSessionDAO quizSessionDAO;

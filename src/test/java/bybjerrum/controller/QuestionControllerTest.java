@@ -12,6 +12,7 @@ import bybjerrum.entity.Difficulty;
 import bybjerrum.entity.Question;
 import bybjerrum.provider.QuestionProvider;
 import bybjerrum.security.TokenService;
+import bybjerrum.security.AuthSessions;
 import bybjerrum.dao.UserDAO;
 import bybjerrum.entity.User;
 import jakarta.persistence.EntityManager;
@@ -23,6 +24,8 @@ import org.junit.jupiter.api.*;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.time.Clock;
 
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.*;
@@ -44,8 +47,8 @@ class QuestionControllerTest {
 
         UserDAO userDAO = new UserDAO(emf);
 
-        User admin = userDAO.createUser("admin", "testpassword");
-        User user = userDAO.createUser("regularuser", "testpassword");
+        User admin = userDAO.createUser("admin@example.test", "Admin", "testpassword");
+        User user = userDAO.createUser("regular@example.test", "Spiller", "testpassword");
 
         try (EntityManager em = emf.createEntityManager()) {
             em.getTransaction().begin();
@@ -60,8 +63,9 @@ class QuestionControllerTest {
 
         TokenService tokenService = new TokenService("test-secret");
 
-        adminToken = tokenService.generateToken(admin.getId());
-        userToken = tokenService.generateToken(user.getId());
+        var sessions = new AuthSessions(emf, tokenService, Clock.systemUTC());
+        adminToken = sessions.start(admin).accessToken();
+        userToken = sessions.start(user).accessToken();
 
         Category category =
                 categoryDAO.create(new Category("Geografi"));
@@ -240,7 +244,7 @@ class QuestionControllerTest {
     @Test
     void importQuestionsWithNonExistingUserReturns401() {
         String token = new TokenService("test-secret")
-                .generateToken(Long.MAX_VALUE);
+                .generateToken(Long.MAX_VALUE, UUID.randomUUID());
 
         given()
                 .baseUri("http://localhost")
@@ -254,19 +258,25 @@ class QuestionControllerTest {
 
     @Test
     void registerCannotGrantAdminRole() {
-        given()
+        String token = given()
                 .baseUri("http://localhost")
                 .port(app.port())
                 .contentType(ContentType.JSON)
+                .header("X-BornQuiz-Auth", "1")
                 .body(Map.of(
-                        "username", "newuser",
+                        "email", "newuser@example.test",
+                        "displayName", "Ny spiller",
                         "password", "testpassword",
-                        "role", "ADMIN"
+                        "passwordConfirmation", "testpassword"
                 ))
                 .when()
                 .post("/auth/register")
                 .then()
-                .statusCode(400);
+                .statusCode(201).extract().path("token");
+
+        given().baseUri("http://localhost").port(app.port())
+                .header("Authorization", "Bearer " + token)
+                .post("/questions/import").then().statusCode(403);
     }
 
 

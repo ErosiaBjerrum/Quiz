@@ -11,35 +11,33 @@ public class UserDAO {
 
     private final EntityManagerFactory emf;
 
-    public User createUser(String username, String password) {
+    public User createUser(String email, String displayName, String password) {
 
         try (EntityManager em = emf.createEntityManager()) {
 
-            if (findByUsername(username) != null) {
-                throw new IllegalArgumentException(
-                        "Username already exists"
-                );
-            }
-
-            User user = new User(username, password);
+            User user = new User(email, displayName, password);
 
             em.getTransaction().begin();
-            em.persist(user);
-            em.getTransaction().commit();
-
-            return user;
+            try {
+                em.persist(user);
+                em.getTransaction().commit();
+                return user;
+            } catch (RuntimeException e) {
+                if (em.getTransaction().isActive()) em.getTransaction().rollback();
+                throw e;
+            }
         }
     }
 
-    public User findByUsername(String username) {
+    public User findByEmail(String email) {
 
         try (EntityManager em = emf.createEntityManager()) {
 
             return em.createQuery(
-                            "SELECT u FROM User u WHERE u.username = :username",
+                            "SELECT u FROM User u WHERE u.email = :email",
                             User.class
                     )
-                    .setParameter("username", username)
+                    .setParameter("email", email)
                     .getResultStream()
                     .findFirst()
                     .orElse(null);

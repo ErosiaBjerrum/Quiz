@@ -2,6 +2,12 @@ package bybjerrum.controller;
 
 import bybjerrum.config.ApplicationConfig;
 import bybjerrum.config.HibernateConfig;
+import bybjerrum.dao.CategoryDAO;
+import bybjerrum.dao.QuestionDAO;
+import bybjerrum.entity.Answer;
+import bybjerrum.entity.Category;
+import bybjerrum.entity.Difficulty;
+import bybjerrum.entity.Question;
 import bybjerrum.security.TokenService;
 import io.javalin.Javalin;
 import io.restassured.response.Response;
@@ -15,6 +21,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -138,6 +145,107 @@ class SecurityControllerTest {
         auth().header("Origin", "http://localhost:5173").post("/auth/refresh").then().statusCode(401);
     }
 
+    @Test
+    void profileRequiresAnAccessTokenAndReturnsAccountDetails() {
+        request().get("/auth/me").then().statusCode(401);
+        auth().body(Map.of("displayName", "Nyt navn")).patch("/auth/me").then().statusCode(401);
+        auth().delete("/auth/me").then().statusCode(401);
+
+        var registered = register(EMAIL, "Peter", PASSWORD, PASSWORD);
+        String token = registered.path("token");
+        account(token).then().statusCode(200)
+                .header("Cache-Control", "no-store")
+                .body("email", equalTo(EMAIL)).body("displayName", equalTo("Peter"))
+                .body("createdAt", equalTo(registered.jsonPath().getString("user.createdAt")))
+                .body("loginMethod", equalTo("email"));
+        assertDoesNotThrow(() -> Instant.parse(registered.jsonPath().getString("user.createdAt")));
+        request().header("Authorization", "Bearer " + token).delete("/auth/me").then().statusCode(403);
+        authenticated(token).header("Origin", "https://other.example.test").delete("/auth/me").then().statusCode(403);
+        account(token).then().statusCode(200);
+    }
+
+    @Test
+    void renamingUsesRegistrationRulesAndUpdatesTheNextQuizWithoutEndingTheSession() {
+        seedQuizQuestions();
+        var registered = register(EMAIL, "Peter", PASSWORD, PASSWORD);
+        String token = registered.path("token");
+        register("other@example.test", "Æble Ø", PASSWORD, PASSWORD).then().statusCode(201);
+        for (String invalid : List.of("  ", "a".repeat(16))) {
+            authenticated(token).body(Map.of("displayName", invalid)).patch("/auth/me").then().statusCode(400);
+        }
+        account(token).then().statusCode(200).body("displayName", equalTo("Peter"));
+        authenticated(token).body(Map.of("displayName", "  Æble Ø   ")).patch("/auth/me").then().statusCode(200)
+                .body("displayName", equalTo("Æble Ø"));
+        account(token).then().statusCode(200).body("displayName", equalTo("Æble Ø"));
+        refresh(registered.cookie(COOKIE)).then().statusCode(200).body("user.displayName", equalTo("Æble Ø"));
+        Response quiz = startQuiz(token);
+        quizRequest(quiz, "status").get().then().statusCode(200).body("username", equalTo("Æble Ø"));
+    }
+
+    @Test
+    void deletingAnAccountRevokesAllItsSessionsAndPreservesOtherAccountsAndQuizData() {
+        seedQuizQuestions();
+        var first = register(EMAIL, "Peter", PASSWORD, PASSWORD);
+        var second = login(EMAIL, PASSWORD);
+        var other = register("other@example.test", "Peter", PASSWORD, PASSWORD);
+        Response quiz = startQuiz(first.path("token"));
+        long answer = quiz.jsonPath().getLong("round.question.answers[0].id");
+        quizRequest(quiz, "answer").contentType("application/json").body(Map.of("answerId", answer))
+                .post().then().statusCode(200);
+        int score = quizRequest(quiz, "status").get().jsonPath().getInt("score");
+
+        var deleted = authenticated(first.path("token")).cookie(COOKIE, first.cookie(COOKIE)).delete("/auth/me");
+        deleted.then().statusCode(204);
+        assertTrue(deleted.header("Set-Cookie").contains("Max-Age=0"));
+        for (Response oldSession : List.of(first, second)) {
+            account(oldSession.path("token")).then().statusCode(401);
+            refresh(oldSession.cookie(COOKIE)).then().statusCode(401);
+        }
+        login(EMAIL, PASSWORD).then().statusCode(401);
+        account(other.path("token")).then().statusCode(200);
+        refresh(other.cookie(COOKIE)).then().statusCode(200);
+        request().get("/categories").then().statusCode(200).body("[0].name", equalTo("Geografi"));
+        quizRequest(quiz, "status").get().then().statusCode(200)
+                .body("answeredQuestions", equalTo(1)).body("score", equalTo(score));
+        startQuiz(other.path("token")).then().statusCode(201);
+        register(EMAIL, "Ny bruger", PASSWORD, PASSWORD).then().statusCode(201);
+    }
+
+    @Test
+    void deletingOneAccountDoesNotClearAnotherAccountsCookie() {
+        var first = register(EMAIL, "Peter", PASSWORD, PASSWORD);
+        var other = register("other@example.test", "Anden", PASSWORD, PASSWORD);
+        var deleted = authenticated(first.path("token")).cookie(COOKIE, other.cookie(COOKIE)).delete("/auth/me");
+        deleted.then().statusCode(204);
+        assertNull(deleted.header("Set-Cookie"));
+        refresh(other.cookie(COOKIE)).then().statusCode(200);
+    }
+
+    private void seedQuizQuestions() {
+        var emf = HibernateConfig.getEntityManagerFactoryForTest();
+        var category = new CategoryDAO(emf).create(new Category("Geografi"));
+        var questions = new QuestionDAO(emf);
+        for (int i = 1; i <= 5; i++) {
+            var question = new Question("Spørgsmål " + i, Difficulty.EASY, category, new ArrayList<>());
+            question.getAnswers().add(new Answer("Korrekt", true, question));
+            question.getAnswers().add(new Answer("Forkert", false, question));
+            questions.create(question);
+        }
+    }
+
+    private Response startQuiz(String token) {
+        var quiz = authenticated(token)
+                .body(Map.of("numberOfQuestions", 5, "difficulties", List.of("EASY")))
+                .post("/quizzes");
+        quiz.then().statusCode(201);
+        return quiz;
+    }
+
+    private RequestSpecification quizRequest(Response quiz, String operation) {
+        return request().header("X-Quiz-Token", quiz.jsonPath().getString("participantToken"))
+                .basePath("/quizzes/" + quiz.jsonPath().getInt("sessionId") + "/" + operation);
+    }
+
     private RequestSpecification request() {
         return given().baseUri("http://localhost").port(app.port()).accept("application/json");
     }
@@ -161,6 +269,10 @@ class SecurityControllerTest {
 
     private Response account(String token) {
         return request().header("Authorization", "Bearer " + token).get("/auth/me");
+    }
+
+    private RequestSpecification authenticated(String token) {
+        return auth().header("Authorization", "Bearer " + token);
     }
 
     private static final class TestClock extends Clock {

@@ -36,9 +36,11 @@ public class AuthSessions {
     public Login start(User user) {
         String secret = randomSecret();
         return database.fromTransaction(db -> {
-            RefreshSession session = new RefreshSession(db.getReference(User.class, user.getId()), hash(secret), clock.instant());
+            User account = db.find(User.class, user.getId(), LockModeType.PESSIMISTIC_READ);
+            if (account == null) throw invalidSession();
+            RefreshSession session = new RefreshSession(account, hash(secret), clock.instant());
             db.persist(session);
-            return login(session, user, secret);
+            return login(session, account, secret);
         });
     }
 
@@ -61,6 +63,15 @@ public class AuthSessions {
         database.inTransaction(db -> {
             RefreshSession session = db.find(RefreshSession.class, credential.id(), LockModeType.PESSIMISTIC_WRITE);
             if (matches(session, credential)) db.remove(session);
+        });
+    }
+
+    public boolean isSessionCookieForUser(String cookie, Long userId) {
+        RefreshCredential credential = parse(cookie);
+        if (credential == null) return false;
+        return database.fromSession(db -> {
+            RefreshSession session = db.find(RefreshSession.class, credential.id());
+            return matches(session, credential) && session.getUser().getId().equals(userId);
         });
     }
 

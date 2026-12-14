@@ -17,6 +17,8 @@ public class SecurityRoutes {
                 post("refresh", controller::refresh);
                 post("logout", controller::logout);
                 get("me", controller::getCurrentUser);
+                patch("me", controller::updateDisplayName);
+                delete("me", controller::deleteAccount);
             });
         };
     }

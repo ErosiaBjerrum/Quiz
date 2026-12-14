@@ -4,7 +4,9 @@ package bybjerrum.dao;
 import bybjerrum.entity.User;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
+import jakarta.persistence.LockModeType;
 import lombok.RequiredArgsConstructor;
+import org.hibernate.SessionFactory;
 
 @RequiredArgsConstructor
 public class UserDAO {
@@ -48,6 +50,25 @@ public class UserDAO {
         try (EntityManager em = emf.createEntityManager()) {
             return em.find(User.class, id);
         }
+    }
+
+    public User updateDisplayName(Long userId, String displayName) {
+        return emf.unwrap(SessionFactory.class).fromTransaction(db -> {
+            User user = db.find(User.class, userId, LockModeType.PESSIMISTIC_WRITE);
+            if (user != null) user.changeDisplayName(displayName);
+            return user;
+        });
+    }
+
+    public void deleteAccount(Long userId) {
+        emf.unwrap(SessionFactory.class).inTransaction(db -> {
+            User user = db.find(User.class, userId, LockModeType.PESSIMISTIC_WRITE);
+            if (user == null) return;
+            db.createMutationQuery("delete from RefreshSession s where s.user.id = :userId")
+                    .setParameter("userId", userId)
+                    .executeUpdate();
+            db.remove(user);
+        });
     }
 
 }

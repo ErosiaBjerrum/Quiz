@@ -118,9 +118,15 @@ The backend runs on port `7070` by default for local development. The production
 | POST | `/auth/login` | Accepts `email` and `password`. Returns 200 with `{ user, token }` and a refresh cookie. |
 | POST | `/auth/refresh` | Accepts the refresh cookie. Returns 200 with `{ user, token }` and a rotated cookie, or 401 for an invalid session. |
 | POST | `/auth/logout` | Revokes the session identified by the cookie, clears the cookie and returns 204. |
-| GET | `/auth/me` | Requires an active bearer access token and returns `{ id, email, displayName }`. |
+| GET | `/auth/me` | Requires an active bearer access token and returns `{ id, email, displayName, createdAt, loginMethod }`. |
+| PATCH | `/auth/me` | Accepts `{ displayName }`. Validates the trimmed name (1–15 Unicode code points) and returns the updated profile with 200. An invalid name returns 400. |
+| DELETE | `/auth/me` | Permanently deletes the authenticated account and all its refresh sessions in one transaction. Returns 204 and clears the browser's refresh cookie when it belongs to that account. |
 
 Send `X-BornQuiz-Auth: 1` on all four auth POSTs. Browser calls use `credentials: "include"`. The backend accepts only the configured frontend origin when an Origin header is present. The host-only cookie uses `Path=/auth`, `HttpOnly`, `SameSite=Strict` and a persistent `Max-Age`. The deployed cookie also uses `Secure`. Local development uses `http://localhost:5173` and `http://localhost:7070`. Production uses `https://quiz.bybjerrum.dk` with the HTTPS API on the same site. The POST header and exact CORS origin protect cookie endpoints from cross-site requests.
+
+The `user` object returned by registration, login and refresh includes the same profile fields as `GET /auth/me`. `createdAt` is an ISO 8601 UTC timestamp. `loginMethod` is `email` for current accounts and also supports `google` for the later Google sign-in flow. Profile mutations require an active bearer token, `X-BornQuiz-Auth: 1` and an allowed browser origin. The authenticated identity determines which account is affected. Requests with missing or invalid access credentials return 401 when the request headers are allowed.
+
+6B uses the existing authenticated session and a separate confirmation in the browser for account deletion. Account deletion removes every session for that account, so all of its access JWTs are rejected on subsequent protected requests. Quiz records currently have no account relation and are preserved, including names used to play. In 6D, extend the same deletion transaction to remove personal question history and anonymize results linked to the account by ID.
 
 Singleplayer question, answer and status requests and the multiplayer participant list require the `X-Quiz-Token` header. Use the private participation token returned when the player starts or joins a quiz. Room codes let players join the lobby.
 

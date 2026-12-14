@@ -10,6 +10,7 @@ import io.javalin.http.BadRequestResponse;
 import io.javalin.http.Context;
 import io.javalin.http.ForbiddenResponse;
 import io.javalin.http.HttpResponseException;
+import io.javalin.http.UnauthorizedResponse;
 import org.hibernate.exception.ConstraintViolationException;
 import org.mindrot.jbcrypt.BCrypt;
 
@@ -54,10 +55,7 @@ public class SecurityController {
         String email = normalizeEmail(request.getEmail());
         if (!validEmail(email)) throw new BadRequestResponse("Indtast en gyldig e-mailadresse.");
 
-        String name = request.getDisplayName() == null ? "" : request.getDisplayName().replaceAll("(?U)^\\s+|\\s+$", "");
-        if (name.isEmpty() || name.codePointCount(0, name.length()) > 15) {
-            throw new BadRequestResponse("Visningsnavnet skal være mellem 1 og 15 tegn.");
-        }
+        String name = validateDisplayName(request.getDisplayName());
         String password = request.getPassword();
         if (password == null || password.codePointCount(0, password.length()) < 8) {
             throw new BadRequestResponse("Adgangskoden skal have mindst 8 tegn.");
@@ -116,6 +114,26 @@ public class SecurityController {
         ctx.header("Cache-Control", "no-store").json(account(sessions.requireUser(ctx)));
     }
 
+    public void updateDisplayName(Context ctx) {
+        requireAuthRequest(ctx);
+        User user = sessions.requireUser(ctx);
+        DisplayNameRequest request = readBody(ctx, DisplayNameRequest.class);
+        User updated = users.updateDisplayName(user.getId(), validateDisplayName(request.displayName()));
+        if (updated == null) throw new UnauthorizedResponse("Din loginsession er udløbet. Log ind igen.");
+        ctx.json(account(updated));
+    }
+
+    public void deleteAccount(Context ctx) {
+        requireAuthRequest(ctx);
+        User user = sessions.requireUser(ctx);
+        boolean clearCookie = sessions.isSessionCookieForUser(ctx.cookie(COOKIE), user.getId());
+        users.deleteAccount(user.getId());
+        if (clearCookie) setCookie(ctx, "", 0);
+        ctx.status(204);
+    }
+
+    private record DisplayNameRequest(String displayName) {}
+
     private void startSession(Context ctx, User user, int status) {
         AuthSessions.Login login = sessions.start(user);
         sessions.logout(ctx.cookie(COOKIE));
@@ -129,7 +147,9 @@ public class SecurityController {
     }
 
     private static Map<String, Object> account(User user) {
-        return Map.of("id", user.getId(), "email", user.getEmail(), "displayName", user.getDisplayName());
+        return Map.of("id", user.getId(), "email", user.getEmail(), "displayName", user.getDisplayName(),
+                "createdAt", user.getCreatedAt().toString(),
+                "loginMethod", user.getGoogleSubject() == null ? "email" : "google");
     }
 
     private void setCookie(Context ctx, String token, long maxAge) {
@@ -165,6 +185,14 @@ public class SecurityController {
 
     private static String normalizeEmail(String email) {
         return email == null ? "" : email.strip().toLowerCase(Locale.ROOT);
+    }
+
+    private static String validateDisplayName(String displayName) {
+        String name = displayName == null ? "" : displayName.replaceAll("(?U)^\\s+|\\s+$", "");
+        if (name.isEmpty() || name.codePointCount(0, name.length()) > 15) {
+            throw new BadRequestResponse("Visningsnavnet skal være mellem 1 og 15 tegn.");
+        }
+        return name;
     }
 
     private static boolean validEmail(String email) {

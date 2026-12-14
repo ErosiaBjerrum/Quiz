@@ -5,6 +5,7 @@ import bybjerrum.dto.LoginRequestDTO;
 import bybjerrum.dto.RegisterRequestDTO;
 import bybjerrum.entity.User;
 import bybjerrum.security.AuthSessions;
+import bybjerrum.security.GoogleLogin;
 import bybjerrum.security.LoginAttempts;
 import io.javalin.http.BadRequestResponse;
 import io.javalin.http.Context;
@@ -20,10 +21,12 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 import java.util.regex.Pattern;
 
 public class SecurityController {
     private static final String COOKIE = "bornquiz_refresh";
+    private static final String GOOGLE_COOKIE = "bornquiz_google";
     private static final String LOCAL_ORIGIN = "http://localhost:5173";
     private static final String PRODUCTION_ORIGIN = "https://quiz.bybjerrum.dk";
     private static final Pattern EMAIL = Pattern.compile(
@@ -33,13 +36,15 @@ public class SecurityController {
 
     private final UserDAO users;
     private final AuthSessions sessions;
+    private final GoogleLogin google;
     private final LoginAttempts attempts;
     private final Clock clock;
     private final boolean deployed;
 
-    public SecurityController(UserDAO users, AuthSessions sessions, Clock clock, boolean deployed) {
+    public SecurityController(UserDAO users, AuthSessions sessions, GoogleLogin google, Clock clock, boolean deployed) {
         this.users = users;
         this.sessions = sessions;
+        this.google = google;
         this.attempts = new LoginAttempts(clock);
         this.clock = clock;
         this.deployed = deployed;
@@ -72,7 +77,7 @@ public class SecurityController {
             for (Throwable cause = e; cause != null; cause = cause.getCause()) {
                 if (cause instanceof ConstraintViolationException violation
                         && "uq_app_users_email".equalsIgnoreCase(violation.getConstraintName())) {
-                    throw new HttpResponseException(409, "Kontoen kunne ikke oprettes med de angivne oplysninger.", Map.of());
+                    throw emailConflict();
                 }
             }
             throw e;
@@ -96,6 +101,59 @@ public class SecurityController {
             return hash != null && matches ? account : null;
         });
         startSession(ctx, user, 200);
+    }
+
+    public void beginGoogleLogin(Context ctx) {
+        requireAuthRequest(ctx);
+        String browser = ctx.cookie(GOOGLE_COOKIE);
+        if (browser == null || !browser.matches("[0-9a-f-]{36}")) browser = UUID.randomUUID().toString();
+        String nonce = google.challenge(browser);
+        setCookie(ctx, GOOGLE_COOKIE, "/auth/google", browser, GoogleLogin.LIFETIME.toSeconds() * 2);
+        ctx.json(Map.of("nonce", nonce));
+    }
+
+    public void googleLogin(Context ctx) {
+        requireAuthRequest(ctx);
+        String browser = ctx.cookie(GOOGLE_COOKIE);
+        GoogleCredential request = readBody(ctx, GoogleCredential.class);
+        GoogleLogin.Identity identity = google.verify(browser, request.credential());
+        User user = users.findByGoogleSubject(identity.subject());
+        if (user != null) {
+            startSession(ctx, user, 200);
+            return;
+        }
+
+        String email = normalizeEmail(identity.email());
+        if (!validEmail(email)) throw GoogleLogin.invalidLogin();
+        if (users.findByEmail(email) != null) throw emailConflict();
+        var normalized = new GoogleLogin.Identity(identity.subject(), email, identity.nonce());
+        String registrationId = google.prepareRegistration(browser, normalized);
+        ctx.status(202).json(Map.of("registrationId", registrationId));
+    }
+
+    public void registerGoogleUser(Context ctx) {
+        requireAuthRequest(ctx);
+        GoogleRegistration request = readBody(ctx, GoogleRegistration.class);
+        String name = validateDisplayName(request.displayName());
+        var identity = google.finishRegistration(ctx.cookie(GOOGLE_COOKIE), request.registrationId());
+        User user;
+        try {
+            user = users.createGoogleUser(identity.email(), name, identity.subject());
+        } catch (ConstraintViolationException e) {
+            if (users.findByGoogleSubject(identity.subject()) != null) {
+                throw new HttpResponseException(409, "Google-kontoen er allerede oprettet. Log ind med Google igen.", Map.of());
+            }
+            if (users.findByEmail(identity.email()) != null) throw emailConflict();
+            throw e;
+        }
+        startSession(ctx, user, 201);
+    }
+
+    private record GoogleCredential(String credential) {}
+    private record GoogleRegistration(String registrationId, String displayName) {}
+
+    private static HttpResponseException emailConflict() {
+        return new HttpResponseException(409, "E-mailadressen bruges allerede. Log ind med din oprindelige loginmetode.", Map.of());
     }
 
     public void refresh(Context ctx) {
@@ -153,7 +211,11 @@ public class SecurityController {
     }
 
     private void setCookie(Context ctx, String token, long maxAge) {
-        ctx.header("Set-Cookie", COOKIE + "=" + token + "; Path=/auth; HttpOnly; SameSite=Strict; Max-Age="
+        setCookie(ctx, COOKIE, "/auth", token, maxAge);
+    }
+
+    private void setCookie(Context ctx, String name, String path, String value, long maxAge) {
+        ctx.header("Set-Cookie", name + "=" + value + "; Path=" + path + "; HttpOnly; SameSite=Strict; Max-Age="
                 + maxAge + (deployed ? "; Secure" : ""));
     }
 
@@ -177,7 +239,7 @@ public class SecurityController {
         try {
             T request = ctx.bodyAsClass(type);
             if (request != null) return request;
-        } catch (RuntimeException e) {
+        } catch (Exception e) {
             throw new BadRequestResponse("Ugyldige formularoplysninger.");
         }
         throw new BadRequestResponse("Ugyldige formularoplysninger.");

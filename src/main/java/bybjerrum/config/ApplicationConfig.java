@@ -24,6 +24,8 @@ import bybjerrum.controller.CategoryController;
 import bybjerrum.routes.CategoryRoutes;
 import io.javalin.http.ForbiddenResponse;
 import bybjerrum.security.AuthSessions;
+import bybjerrum.security.GoogleLogin;
+import bybjerrum.security.GoogleIdTokens;
 import io.javalin.Javalin;
 import jakarta.persistence.EntityManagerFactory;
 
@@ -56,10 +58,17 @@ public class ApplicationConfig {
 
     public Javalin createApp(EntityManagerFactory emf, QuestionProvider questionProvider, TokenService tokenService,
                              Clock clock, boolean deployed) {
+        var googleVerifier = GoogleIdTokens.configured(System.getenv("GOOGLE_CLIENT_ID"), clock);
+        return createApp(emf, questionProvider, tokenService, clock, deployed, googleVerifier);
+    }
+
+    public Javalin createApp(EntityManagerFactory emf, QuestionProvider questionProvider, TokenService tokenService,
+                             Clock clock, boolean deployed, GoogleLogin.Verifier googleVerifier) {
         QuestionDAO questionDAO = new QuestionDAO(emf);
         UserDAO userDAO = new UserDAO(emf);
         AuthSessions sessions = new AuthSessions(emf, tokenService, clock);
-        SecurityController securityController = new SecurityController(userDAO, sessions, clock, deployed);
+        var google = new GoogleLogin(clock, googleVerifier);
+        SecurityController securityController = new SecurityController(userDAO, sessions, google, clock, deployed);
         CategoryDAO categoryDAO = new CategoryDAO(emf);
         CategoryController categoryController =
                 new CategoryController(categoryDAO);

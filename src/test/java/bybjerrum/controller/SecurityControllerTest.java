@@ -8,6 +8,7 @@ import bybjerrum.entity.Answer;
 import bybjerrum.entity.Category;
 import bybjerrum.entity.Difficulty;
 import bybjerrum.entity.Question;
+import bybjerrum.security.GoogleLogin;
 import bybjerrum.security.TokenService;
 import io.javalin.Javalin;
 import io.restassured.response.Response;
@@ -24,6 +25,8 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.equalTo;
@@ -31,17 +34,23 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class SecurityControllerTest {
     private static final String COOKIE = "bornquiz_refresh";
+    private static final String GOOGLE_COOKIE = "bornquiz_google";
     private static final String EMAIL = "peter@example.test";
     private static final String PASSWORD = "  kodeord  ";
     private Javalin app;
     private TestClock clock;
+    private final Map<String, GoogleLogin.Identity> googleCredentials = new ConcurrentHashMap<>();
 
     @BeforeEach
     void start() {
         clock = new TestClock();
         app = new ApplicationConfig().createApp(
                 HibernateConfig.getEntityManagerFactoryForTest(), List::of,
-                new TokenService("test-secret", clock), clock, false).start(0);
+                new TokenService("test-secret", clock), clock, false, credential -> {
+                    GoogleLogin.Identity identity = googleCredentials.get(credential);
+                    if (identity == null) throw GoogleLogin.invalidLogin();
+                    return identity;
+                }).start(0);
     }
 
     @AfterEach
@@ -219,6 +228,114 @@ class SecurityControllerTest {
         deleted.then().statusCode(204);
         assertNull(deleted.header("Set-Cookie"));
         refresh(other.cookie(COOKIE)).then().statusCode(200);
+    }
+
+    @Test
+    void googleUsesVerifiedIdentityAndTheSameProfileAndSessionLifecycle() {
+        var first = googleAttempt("subject-one", "  PETER@example.test ");
+        Response pending = googleLogin(first);
+        pending.then().statusCode(202);
+        assertNull(pending.cookie(COOKIE));
+        String registrationId = pending.path("registrationId");
+        googleRegister(first, registrationId, "  ").then().statusCode(400);
+        googleRegister(first, registrationId, "a".repeat(16)).then().statusCode(400);
+        auth().cookie(GOOGLE_COOKIE, first.browser())
+                .body(Map.of("registrationId", registrationId, "displayName", "  Æble Ø ",
+                        "email", "intruder@example.test", "subject", "wrong", "role", "ADMIN"))
+                .post("/auth/google/register").then().statusCode(400);
+        var registered = googleRegister(first, registrationId, "  Æble Ø ");
+        registered.then().statusCode(201).body("user.email", equalTo(EMAIL))
+                .body("user.displayName", equalTo("Æble Ø")).body("user.loginMethod", equalTo("google"));
+        String token = registered.path("token");
+        authenticated(token).post("/questions/import").then().statusCode(403);
+        login(EMAIL, PASSWORD).then().statusCode(401);
+        googleRegister(first, registrationId, "Gentaget").then().statusCode(401);
+        account(token).then().statusCode(200).body("loginMethod", equalTo("google"));
+        authenticated(token).body(Map.of("displayName", "Ny Æble")).patch("/auth/me")
+                .then().statusCode(200).body("displayName", equalTo("Ny Æble"));
+        var renewed = refresh(registered.cookie(COOKIE));
+        renewed.then().statusCode(200).body("user.displayName", equalTo("Ny Æble"));
+        auth().cookie(COOKIE, renewed.cookie(COOKIE)).post("/auth/logout").then().statusCode(204);
+        account(renewed.path("token")).then().statusCode(401);
+
+        var returning = googleLogin(googleAttempt("subject-one", "changed@example.test"));
+        returning.then().statusCode(200).body("user.id", equalTo(registered.jsonPath().getInt("user.id")))
+                .body("user.displayName", equalTo("Ny Æble")).body("user.email", equalTo(EMAIL));
+        var another = googleLogin(googleAttempt("subject-one", EMAIL));
+        another.then().statusCode(200);
+        authenticated(returning.path("token")).cookie(COOKIE, returning.cookie(COOKIE))
+                .delete("/auth/me").then().statusCode(204);
+        account(returning.path("token")).then().statusCode(401);
+        account(another.path("token")).then().statusCode(401);
+        refresh(another.cookie(COOKIE)).then().statusCode(401);
+        googleLogin(googleAttempt("subject-one", EMAIL)).then().statusCode(202);
+    }
+
+    @Test
+    void googleChallengesAndRegistrationsAreBrowserBoundSingleUseAndShortLived() {
+        request().post("/auth/google/challenge").then().statusCode(403);
+        auth().header("Origin", "https://other.example.test").post("/auth/google/challenge").then().statusCode(403);
+        var first = googleAttempt("subject-one", EMAIL);
+        var other = googleAttempt("subject-two", "other@example.test");
+        auth().cookie(GOOGLE_COOKIE, first.browser()).body(Map.of("credential", "invalid"))
+                .post("/auth/google").then().statusCode(401);
+        auth().body(Map.of("credential", first.credential())).post("/auth/google").then().statusCode(401);
+        googleLogin(new GoogleAttempt(other.browser(), first.credential())).then().statusCode(401);
+        var pending = googleLogin(first);
+        pending.then().statusCode(202);
+        String registrationId = pending.path("registrationId");
+        googleLogin(first).then().statusCode(401);
+        googleRegister(other, registrationId, "Anden fane").then().statusCode(401);
+        auth().cookie(GOOGLE_COOKIE, first.browser()).header("Origin", "https://other.example.test")
+                .body(Map.of("registrationId", registrationId, "displayName", "Peter"))
+                .post("/auth/google/register").then().statusCode(403);
+        clock.advance(GoogleLogin.LIFETIME);
+        googleRegister(first, registrationId, "Peter").then().statusCode(401);
+        googleLogin(other).then().statusCode(401);
+    }
+
+    @Test
+    void googleCannotLinkOrDuplicateAnExistingEmailAccount() {
+        var pendingAttempt = googleAttempt("subject-one", EMAIL);
+        Response pending = googleLogin(pendingAttempt);
+        pending.then().statusCode(202);
+        var existing = register(EMAIL, "Peter", PASSWORD, PASSWORD);
+        existing.then().statusCode(201);
+        var lateConflict = googleRegister(pendingAttempt, pending.path("registrationId"), "Google");
+        lateConflict.then().statusCode(409);
+        assertNull(lateConflict.cookie(COOKIE));
+        var conflict = googleLogin(googleAttempt("subject-one", " PETER@example.test "));
+        conflict.then().statusCode(409);
+        assertTrue(conflict.asString().contains("oprindelige loginmetode"));
+        assertNull(conflict.cookie(COOKIE));
+        login(EMAIL, PASSWORD).then().statusCode(200).body("user.loginMethod", equalTo("email"));
+
+        var differentEmail = googleAttempt("subject-one", "other@example.test");
+        var otherPending = googleLogin(differentEmail);
+        otherPending.then().statusCode(202);
+        googleRegister(differentEmail, otherPending.path("registrationId"), "Google").then().statusCode(201);
+        register("OTHER@example.test", "E-mail", PASSWORD, PASSWORD).then().statusCode(409);
+        googleLogin(googleAttempt("subject-two", "other@example.test")).then().statusCode(409);
+    }
+
+    private record GoogleAttempt(String browser, String credential) {}
+
+    private GoogleAttempt googleAttempt(String subject, String email) {
+        var challenge = auth().post("/auth/google/challenge");
+        challenge.then().statusCode(200).header("Cache-Control", "no-store");
+        String credential = UUID.randomUUID().toString();
+        googleCredentials.put(credential, new GoogleLogin.Identity(subject, email, challenge.path("nonce")));
+        return new GoogleAttempt(challenge.cookie(GOOGLE_COOKIE), credential);
+    }
+
+    private Response googleLogin(GoogleAttempt attempt) {
+        return auth().cookie(GOOGLE_COOKIE, attempt.browser()).body(Map.of("credential", attempt.credential()))
+                .post("/auth/google");
+    }
+
+    private Response googleRegister(GoogleAttempt attempt, String registrationId, String displayName) {
+        return auth().cookie(GOOGLE_COOKIE, attempt.browser())
+                .body(Map.of("registrationId", registrationId, "displayName", displayName)).post("/auth/google/register");
     }
 
     private void seedQuizQuestions() {

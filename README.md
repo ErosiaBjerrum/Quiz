@@ -116,15 +116,22 @@ The backend runs on port `7070` by default for local development. The production
 | GET | `/quizzes/rooms/{sessionId}/participants` | Get the room's players |
 | POST | `/auth/register` | Accepts `email`, `displayName`, `password` and `passwordConfirmation`. Returns 201 with `{ user, token }` and a refresh cookie. |
 | POST | `/auth/login` | Accepts `email` and `password`. Returns 200 with `{ user, token }` and a refresh cookie. |
+| POST | `/auth/google/challenge` | Returns 200 with `{ nonce }` and sets a short-lived HttpOnly browser cookie scoped to `/auth/google`. |
+| POST | `/auth/google` | Accepts `{ credential }` from the Google Identity Services callback. Returns 200 with a BornQuiz session for a known Google subject, or 202 with `{ registrationId }` for a new subject. |
+| POST | `/auth/google/register` | Accepts `{ registrationId, displayName }`. Returns 201 with a BornQuiz session after validating the display name and creating the verified user's account. |
 | POST | `/auth/refresh` | Accepts the refresh cookie. Returns 200 with `{ user, token }` and a rotated cookie, or 401 for an invalid session. |
 | POST | `/auth/logout` | Revokes the session identified by the cookie, clears the cookie and returns 204. |
 | GET | `/auth/me` | Requires an active bearer access token and returns `{ id, email, displayName, createdAt, loginMethod }`. |
 | PATCH | `/auth/me` | Accepts `{ displayName }`. Validates the trimmed name (1–15 Unicode code points) and returns the updated profile with 200. An invalid name returns 400. |
 | DELETE | `/auth/me` | Permanently deletes the authenticated account and all its refresh sessions in one transaction. Returns 204 and clears the browser's refresh cookie when it belongs to that account. |
 
-Send `X-BornQuiz-Auth: 1` on all four auth POSTs. Browser calls use `credentials: "include"`. The backend accepts only the configured frontend origin when an Origin header is present. The host-only cookie uses `Path=/auth`, `HttpOnly`, `SameSite=Strict` and a persistent `Max-Age`. The deployed cookie also uses `Secure`. Local development uses `http://localhost:5173` and `http://localhost:7070`. Production uses `https://quiz.bybjerrum.dk` with the HTTPS API on the same site. The POST header and exact CORS origin protect cookie endpoints from cross-site requests.
+Send `X-BornQuiz-Auth: 1` on auth POSTs. Browser calls use `credentials: "include"`. The backend accepts only the configured frontend origin when an Origin header is present. The host-only refresh cookie uses `Path=/auth`, `HttpOnly`, `SameSite=Strict` and a persistent `Max-Age`. The deployed cookies also use `Secure`. Local development uses `http://localhost:5173` and `http://localhost:7070`. Production uses `https://quiz.bybjerrum.dk` with the HTTPS API on the same site. The POST header and exact CORS origin protect cookie endpoints from cross-site requests.
 
-The `user` object returned by registration, login and refresh includes the same profile fields as `GET /auth/me`. `createdAt` is an ISO 8601 UTC timestamp. `loginMethod` is `email` for current accounts and also supports `google` for the later Google sign-in flow. Profile mutations require an active bearer token, `X-BornQuiz-Auth: 1` and an allowed browser origin. The authenticated identity determines which account is affected. Requests with missing or invalid access credentials return 401 when the request headers are allowed.
+The `user` object returned by registration, login and refresh includes the same profile fields as `GET /auth/me`. `createdAt` is an ISO 8601 UTC timestamp. `loginMethod` is `email` or `google`. Profile mutations require an active bearer token, `X-BornQuiz-Auth: 1` and an allowed browser origin. The authenticated identity determines which account is affected. Requests with missing or invalid access credentials return 401 when the request headers are allowed.
+
+Google login uses Google's `GoogleIdTokenVerifier` from `google-api-client` to validate the signature, issuer, audience and token lifetime. BornQuiz requires a verified email, a Google subject, and a one-time nonce bound to the browser cookie. An unused challenge or registration ticket expires after ten minutes. The tickets live in memory in the Javalin instance. A restart during sign-in requires starting the Google flow again. Invalid or expired credentials and tickets return 401, an invalid display name returns 400, an account conflict returns 409 and an unavailable Google login returns 503.
+
+The backend looks up returning Google users by the verified `sub` claim. New accounts use the verified, normalized email and the display name supplied in the registration step, with the USER role and an empty password hash. Email conflicts leave the existing account intact. For addresses hosted by a third party, Google's email verification can reflect a previous ownership check. Signing out of BornQuiz and deleting a BornQuiz account affect BornQuiz sessions and data. See [Google's server verification guide](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token) and [JavaScript API reference](https://developers.google.com/identity/gsi/web/reference/js-reference).
 
 6B uses the existing authenticated session and a separate confirmation in the browser for account deletion. Account deletion removes every session for that account, so all of its access JWTs are rejected on subsequent protected requests. Quiz records currently have no account relation and are preserved, including names used to play. In 6D, extend the same deletion transaction to remove personal question history and anonymize results linked to the account by ID.
 
@@ -255,6 +262,8 @@ The application requires a JWT signing secret. Java reads it from the process en
 3. In IntelliJ, select the shared `Main` run configuration, which references `$PROJECT_DIR$/.env`. If necessary, verify the file reference under **Run → Edit Configurations**.
 
 The `.env` file is excluded from version control and must be created separately in each local development environment. The `.env.example` template is committed to the repository. Java does not load `.env` files directly; IntelliJ supplies the variables to the Java process. When running outside IntelliJ, provide the variables through the runtime environment instead.
+
+For Google sign-in, set `GOOGLE_CLIENT_ID` in the same backend environment. Use the same public Web client ID as the frontend's `VITE_GOOGLE_CLIENT_ID`. A missing backend value disables Google sign-in. The popup callback uses the public ID and Google ID tokens.
 
 ### Start the backend
 

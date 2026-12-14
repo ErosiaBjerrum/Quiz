@@ -14,21 +14,16 @@ public class UserDAO {
     private final EntityManagerFactory emf;
 
     public User createUser(String email, String displayName, String password) {
+        return save(new User(email, displayName, password));
+    }
 
-        try (EntityManager em = emf.createEntityManager()) {
+    public User createGoogleUser(String email, String displayName, String subject) {
+        return save(User.fromGoogle(email, displayName, subject));
+    }
 
-            User user = new User(email, displayName, password);
-
-            em.getTransaction().begin();
-            try {
-                em.persist(user);
-                em.getTransaction().commit();
-                return user;
-            } catch (RuntimeException e) {
-                if (em.getTransaction().isActive()) em.getTransaction().rollback();
-                throw e;
-            }
-        }
+    private User save(User user) {
+        emf.unwrap(SessionFactory.class).inTransaction(db -> db.persist(user));
+        return user;
     }
 
     public User findByEmail(String email) {
@@ -44,6 +39,13 @@ public class UserDAO {
                     .findFirst()
                     .orElse(null);
         }
+    }
+
+    public User findByGoogleSubject(String subject) {
+        return emf.unwrap(SessionFactory.class).fromSession(db -> db
+                .createQuery("SELECT u FROM User u WHERE u.googleSubject = :subject", User.class)
+                .setParameter("subject", subject)
+                .uniqueResult());
     }
 
     public User findById(Long id) {

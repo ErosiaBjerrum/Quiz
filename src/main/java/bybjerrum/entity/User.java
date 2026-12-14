@@ -48,6 +48,14 @@ public class User {
         );
     }
 
+    public static User fromGoogle(String email, String displayName, String subject) {
+        User user = new User();
+        user.email = email;
+        user.displayName = displayName;
+        user.googleSubject = subject;
+        return user;
+    }
+
     public boolean verifyPassword(String password) {
         return passwordHash != null && BCrypt.checkpw(password, passwordHash);
     }

@@ -14,6 +14,9 @@ public class SecurityRoutes {
 
                 post("register", controller::register);
                 post("login", controller::login);
+                post("google/challenge", controller::beginGoogleLogin);
+                post("google", controller::googleLogin);
+                post("google/register", controller::registerGoogleUser);
                 post("refresh", controller::refresh);
                 post("logout", controller::logout);
                 get("me", controller::getCurrentUser);

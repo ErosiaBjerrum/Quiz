@@ -1,15 +1,17 @@
 package bybjerrum.routes;
 
 import bybjerrum.controller.CategoryController;
-import io.javalin.Javalin;
+import io.javalin.apibuilder.EndpointGroup;
 import lombok.RequiredArgsConstructor;
+
+import static io.javalin.apibuilder.ApiBuilder.get;
 
 @RequiredArgsConstructor
 public class CategoryRoutes {
 
     private final CategoryController categoryController;
 
-    public void register(Javalin app) {
-        app.get("/categories", categoryController::getAll);
+    public EndpointGroup getRoutes() {
+        return () -> get("/categories", categoryController::getAll);
     }
 }

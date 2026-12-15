@@ -13,8 +13,6 @@ import io.javalin.http.BadRequestResponse;
 import io.javalin.websocket.WsConfig;
 import io.javalin.websocket.WsContext;
 import lombok.extern.slf4j.Slf4j;
-import org.eclipse.jetty.websocket.common.WebSocketSession;
-import org.eclipse.jetty.websocket.core.internal.WebSocketCoreSession;
 
 import java.time.Duration;
 import java.util.List;
@@ -26,7 +24,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
@@ -41,6 +39,7 @@ public class QuizWebSocketController {
     private static final String DELIVERED_QUESTION_IDS = "deliveredQuestionIds";
     private static final String PARTICIPANT_USER_ID = "participantUserId";
     private static final String CONNECTION_CHECK = "quizConnectionCheck";
+    private static final String CONNECTION_ACTIVITY = "quizConnectionActivity";
     private static final int START_COUNTDOWN_SECONDS = 5;
     private static final int JOIN_TIMEOUT_SECONDS = 30;
     private static final int PING_INTERVAL_SECONDS = 10;
@@ -105,9 +104,13 @@ public class QuizWebSocketController {
 
     public void register(WsConfig ws) {
         ws.onConnect(ctx -> ctx.session.setIdleTimeout(Duration.ofSeconds(5)));
+        ws.onPing(this::recordConnectionActivity);
+        ws.onPong(this::recordConnectionActivity);
+        ws.onBinaryMessage(this::recordConnectionActivity);
 
         ws.onMessage(ctx -> {
             long receivedAtNanos = System.nanoTime();
+            recordConnectionActivity(ctx);
             RoomConnection member = ctx.attribute(ROOM_CONNECTION);
             if (member == null) {
                 authenticate(ctx, ctx.message());
@@ -221,16 +224,19 @@ public class QuizWebSocketController {
         broadcast(sessionId, message("PARTICIPANTS_UPDATED", lobby), ctx);
     }
 
+    private void recordConnectionActivity(WsContext ctx) {
+        AtomicBoolean activity = ctx.attribute(CONNECTION_ACTIVITY);
+        if (activity != null) activity.set(true);
+    }
+
     private void watchConnection(WsContext ctx) {
-        // Jetty's idle timeout also counts writes. Check incoming frames, including native pongs.
-        var coreSession = (WebSocketCoreSession) ((WebSocketSession) ctx.session).getCoreSession();
-        var connection = coreSession.getConnection();
-        var lastFramesIn = new AtomicLong(connection.getMessagesIn());
+        // Jetty's idle timeout also counts writes. Only incoming messages count here.
+        var activity = new AtomicBoolean();
+        ctx.attribute(CONNECTION_ACTIVITY, activity);
         ctx.session.setIdleTimeout(Duration.ZERO);
         ctx.enableAutomaticPings(PING_INTERVAL_SECONDS, TimeUnit.SECONDS);
         ctx.attribute(CONNECTION_CHECK, timer.scheduleWithFixedDelay(() -> {
-            long framesIn = connection.getMessagesIn();
-            if (framesIn == lastFramesIn.getAndSet(framesIn)) {
+            if (!activity.getAndSet(false)) {
                 ctx.session.disconnect();
             }
         }, CONNECTION_CHECK_SECONDS, CONNECTION_CHECK_SECONDS, TimeUnit.SECONDS));

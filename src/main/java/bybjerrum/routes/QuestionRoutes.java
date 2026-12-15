@@ -1,17 +1,22 @@
 package bybjerrum.routes;
 
 import bybjerrum.controller.QuestionController;
-import io.javalin.Javalin;
+import io.javalin.apibuilder.EndpointGroup;
 import lombok.RequiredArgsConstructor;
+
+import static io.javalin.apibuilder.ApiBuilder.get;
+import static io.javalin.apibuilder.ApiBuilder.post;
 
 @RequiredArgsConstructor
 public class QuestionRoutes {
 
     private final QuestionController questionController;
 
-    public void register(Javalin app) {
-        app.get("/questions", questionController::getAllQuestions);
-        app.post("/questions/import", questionController::importQuestions);
+    public EndpointGroup getRoutes() {
+        return () -> {
+            get("/questions", questionController::getAllQuestions);
+            post("/questions/import", questionController::importQuestions);
+        };
     }
 
 }

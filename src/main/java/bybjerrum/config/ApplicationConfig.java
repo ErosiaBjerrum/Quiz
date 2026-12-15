@@ -111,8 +111,12 @@ public class ApplicationConfig {
         QuestionRoutes questionRoutes =
                 new QuestionRoutes(questionController);
 
-        Javalin app = Javalin.create(config -> {
+        QuizWebSocketController webSocketController =
+                new QuizWebSocketController(quizService);
 
+        quizController.setWebSocketController(webSocketController);
+
+        return Javalin.create(config -> {
             config.bundledPlugins.enableCors(cors -> {
                 cors.addRule(rule -> {
                     rule.allowHost(securityController.allowedOrigins().getFirst());
@@ -120,54 +124,31 @@ public class ApplicationConfig {
                 });
             });
 
-            config.router.apiBuilder(
+            config.routes.apiBuilder(
                     QuizRoutes.getRoutes(quizController)
             );
 
-            config.router.apiBuilder(
+            config.routes.apiBuilder(
                     SecurityRoutes.getRoutes(securityController)
             );
+            config.routes.exception(IllegalArgumentException.class, (e, ctx) ->
+                    ctx.status(400).json(Map.of("status", 400, "msg", e.getMessage())));
+            config.routes.exception(Exception.class, (e, ctx) -> {
+                e.printStackTrace();
+                ctx.status(500).json(Map.of("status", 500, "msg", "An unexpected server error occurred"));
+            });
+
+            config.routes.before("/questions/import", ctx -> {
+                User user = sessions.requireUser(ctx);
+                if (user.getRole() != Role.ADMIN) {
+                    throw new ForbiddenResponse("Administrator access required");
+                }
+            });
+
+            config.routes.apiBuilder(questionRoutes.getRoutes());
+            config.routes.apiBuilder(categoryRoutes.getRoutes());
+            config.routes.ws("/ws/quiz/{sessionId}", webSocketController::register);
+            config.events.serverStopping(presentations::stop);
         });
-
-        app.exception(IllegalArgumentException.class, (e, ctx) -> {
-
-            ctx.status(400).json(
-                    Map.of(
-                            "status", 400,
-                            "msg", e.getMessage()
-                    )
-            );
-        });
-
-        app.exception(Exception.class, (e, ctx) -> {
-
-            e.printStackTrace();
-            ctx.status(500).json(
-                    Map.of(
-                            "status", 500,
-                            "msg", "An unexpected server error occurred"
-                    )
-            );
-        });
-
-        app.before("/questions/import", ctx -> {
-            User user = sessions.requireUser(ctx);
-            if (user.getRole() != Role.ADMIN) {
-                throw new ForbiddenResponse("Administrator access required");
-            }
-        });
-
-        questionRoutes.register(app);
-        categoryRoutes.register(app);
-
-        QuizWebSocketController webSocketController =
-                new QuizWebSocketController(quizService);
-
-        quizController.setWebSocketController(webSocketController);
-
-        app.ws("/ws/quiz/{sessionId}", webSocketController::register);
-        app.events(events -> events.serverStopping(presentations::stop));
-
-        return app;
     }
 }

@@ -61,6 +61,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class QuizWebSocketControllerTest {
 
     private Javalin app;
+    private Javalin cleanupApp;
     private EntityManagerFactory emf;
     private QuizWebSocketController cleanupController;
     private final AtomicLong ticketClock = new AtomicLong();
@@ -87,13 +88,15 @@ class QuizWebSocketControllerTest {
                 new PersonalizedQuestionSelection(new QuestionHistoryDAO(emf), Clock.systemUTC()),
                 new QuestionPresentationService(new QuestionHistoryDAO(emf), Clock.systemUTC()));
         cleanupController = new QuizWebSocketController(service, ticketClock::get);
-        app.ws("/cleanup-test/{sessionId}", cleanupController::register);
         app.start(0);
     }
 
     @AfterEach
     void tearDown() {
         try {
+            if (cleanupApp != null) {
+                cleanupApp.stop();
+            }
             if (app != null) {
                 app.stop();
             }
@@ -1284,7 +1287,11 @@ class QuizWebSocketControllerTest {
     }
 
     private QuizSocket roomCleanupSocket(HttpClient http, int sessionId) throws Exception {
-        return new QuizSocket(http, URI.create("ws://localhost:" + app.port() + "/cleanup-test/" + sessionId));
+        if (cleanupApp == null) {
+            cleanupApp = Javalin.create(config ->
+                    config.routes.ws("/cleanup-test/{sessionId}", cleanupController::register)).start(0);
+        }
+        return new QuizSocket(http, URI.create("ws://localhost:" + cleanupApp.port() + "/cleanup-test/" + sessionId));
     }
 
     private Map<?, ?> roomRegistry(QuizWebSocketController controller) throws Exception {

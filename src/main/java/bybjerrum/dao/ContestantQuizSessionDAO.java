@@ -71,8 +71,21 @@ public class ContestantQuizSessionDAO {
     public void delete(ContestantQuizSession participation) {
         emf.unwrap(SessionFactory.class).inTransaction(em -> {
             QuizSessionDAO.lockRoom(em, participation.getQuizSession().getId());
-            em.remove(em.getReference(ContestantQuizSession.class, participation.getId()));
+            var player = em.find(ContestantQuizSession.class, participation.getId());
+            if (player != null) removeParticipants(em, List.of(player));
         });
+    }
+
+    static void removeParticipants(EntityManager em, List<ContestantQuizSession> players) {
+        if (players.isEmpty()) return;
+        var contestantIds = players.stream().map(player -> player.getContestant().getId()).distinct().toList();
+        players.forEach(em::remove);
+        em.flush();
+        em.createQuery("""
+                DELETE FROM Contestant c WHERE c.id IN :contestantIds
+                  AND NOT EXISTS (SELECT 1 FROM ContestantQuizSession p WHERE p.contestant.id = c.id)
+                  AND NOT EXISTS (SELECT 1 FROM QuizSession q WHERE q.hostContestantId = c.id)
+                """).setParameter("contestantIds", contestantIds).executeUpdate();
     }
 
     public ContestantQuizSession getBySessionId(int sessionId) {

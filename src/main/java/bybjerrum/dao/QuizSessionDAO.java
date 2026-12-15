@@ -148,11 +148,20 @@ public class QuizSessionDAO {
     public void abortMultiplayerRoom(int sessionId) {
         emf.unwrap(SessionFactory.class).inTransaction(em -> {
             QuizSession room = lockRoom(em, sessionId);
-            if (room != null && !room.isFinished()) {
+            if (room != null && room.getHostContestantId() != null && !room.isFinished()) {
                 room.setPhase(QuizPhase.FINISHED);
                 room.setFinished(true);
+                room.setRoomCode(null);
             }
         });
+    }
+
+    public void closeAbandonedMultiplayerRooms() {
+        emf.unwrap(SessionFactory.class).inTransaction(em -> em.createMutationQuery("""
+                UPDATE QuizSession q SET q.phase = :finished, q.finished = true, q.roomCode = null
+                WHERE q.hostContestantId IS NOT NULL AND q.finished = false
+                  AND (q.phase IS NULL OR q.phase <> :finished)
+                """).setParameter("finished", QuizPhase.FINISHED).executeUpdate());
     }
 
     public QuizSession startMultiplayerRoom(int sessionId, Set<String> connectedTokens, RoomQuestionSelection selection) {
@@ -161,9 +170,8 @@ public class QuizSessionDAO {
             var players = ContestantQuizSessionDAO.getAllBySessionId(em, sessionId);
             var connected = players.stream().filter(player -> connectedTokens.contains(player.getParticipantToken())).toList();
             List<Question> questions = selection.select(em, room, connected);
-            for (var player : players) {
-                if (!connectedTokens.contains(player.getParticipantToken())) em.remove(player);
-            }
+            ContestantQuizSessionDAO.removeParticipants(em, players.stream()
+                    .filter(player -> !connectedTokens.contains(player.getParticipantToken())).toList());
             room.setQuestions(questions);
             room.setPhase(QuizPhase.QUESTION);
             questions.getFirst().getAnswers().size();

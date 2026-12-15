@@ -30,6 +30,33 @@ import static org.junit.jupiter.api.Assertions.*;
 class QuizServiceTest {
 
     @Test
+    void startPrunesDisconnectedPlayersButKeepsReferencedContestants() {
+        var host = quizService.createMultiplayerRoomWithFilters("Host", 5, List.of(Difficulty.EASY), List.of(), null);
+        var otherHost = quizService.createMultiplayerRoomWithFilters("Other", 5, List.of(Difficulty.EASY), List.of(), null);
+        var room = host.getQuizSession();
+        var connected = joinPlayer(room);
+        var orphan = quizService.joinMultiplayerRoom(room.getId(), "Orphan", UUID.randomUUID().toString());
+        var shared = quizService.joinMultiplayerRoom(room.getId(), "Shared", UUID.randomUUID().toString());
+        var hostReference = quizService.joinMultiplayerRoom(room.getId(), "Referenced", UUID.randomUUID().toString());
+        var database = HibernateConfig.getEntityManagerFactoryForTest().unwrap(SessionFactory.class);
+        database.inTransaction(em -> {
+            var otherRoom = em.find(QuizSession.class, otherHost.getQuizSession().getId());
+            em.persist(new ContestantQuizSession(em.find(Contestant.class, shared.getContestant().getId()), otherRoom));
+            otherRoom.setHostContestantId(hostReference.getContestant().getId());
+        });
+
+        quizService.startMultiplayerQuiz(room.getId(), host.getParticipantToken(),
+                Set.of(host.getParticipantToken(), connected.getParticipantToken()));
+
+        assertEquals(2, participationDAO.getAllBySessionId(room.getId()).size());
+        database.inSession(em -> {
+            assertNull(em.find(Contestant.class, orphan.getContestant().getId()));
+            assertNotNull(em.find(Contestant.class, shared.getContestant().getId()));
+            assertNotNull(em.find(Contestant.class, hostReference.getContestant().getId()));
+        });
+    }
+
+    @Test
     void registeredNamesAreNumberedWithinFifteenCharacters() {
         String displayName = "PeterLangtNavnX";
         var host = quizService.createMultiplayerRoomWithFilters(

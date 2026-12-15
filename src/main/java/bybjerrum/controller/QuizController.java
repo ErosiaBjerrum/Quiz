@@ -45,6 +45,7 @@ public class QuizController {
     public void createMultiplayerRoom(Context ctx) {
         ContestantQuizSession host = createSession(ctx, true);
         QuizSession session = host.getQuizSession();
+        webSocketController.awaitHost(session.getId());
 
         ctx.header("Cache-Control", "no-store").status(201).json(Map.of(
                 "sessionId", session.getId(),

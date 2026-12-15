@@ -16,6 +16,7 @@ import java.util.concurrent.TimeUnit;
 @RequiredArgsConstructor
 public class QuestionPresentationService {
     private static final int QUEUE_CAPACITY = 1024;
+    private static final int SHUTDOWN_TIMEOUT_SECONDS = 2;
     private final QuestionHistoryDAO history;
     private final Clock clock;
     private final ThreadPoolExecutor writer = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
@@ -41,5 +42,13 @@ public class QuestionPresentationService {
 
     public void stop() {
         writer.shutdown();
+        try {
+            if (!writer.awaitTermination(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                log.warn("Question history shutdown timed out with {} queued writes", writer.shutdownNow().size());
+            }
+        } catch (InterruptedException e) {
+            writer.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
 }

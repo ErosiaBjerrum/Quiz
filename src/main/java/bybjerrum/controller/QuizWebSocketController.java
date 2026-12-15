@@ -43,20 +43,25 @@ public class QuizWebSocketController {
     private static final String CONNECTION_ACTIVITY = "quizConnectionActivity";
     private static final int START_COUNTDOWN_SECONDS = 5;
     private static final int JOIN_TIMEOUT_SECONDS = 30;
+    private static final int HOST_TIMEOUT_SECONDS = 30;
+    private static final int ROOM_CLEANUP_INTERVAL_SECONDS = 5;
+    private static final int SHUTDOWN_TIMEOUT_SECONDS = 2;
     private static final int PING_INTERVAL_SECONDS = 10;
     private static final int CONNECTION_CHECK_SECONDS = 25;
     private final Map<Integer, Set<WsContext>> rooms = new ConcurrentHashMap<>();
     private final Map<String, PendingJoin> pendingJoins = new ConcurrentHashMap<>();
+    private final Map<Integer, Long> roomDeadlines = new ConcurrentHashMap<>();
     private final QuizService quizService;
-    private final LongSupplier ticketClock;
+    private final LongSupplier nanoClock;
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final ScheduledExecutorService timer =
-            Executors.newSingleThreadScheduledExecutor();
+            Executors.newSingleThreadScheduledExecutor(
+                    Thread.ofPlatform().daemon().name("quiz-timer").factory());
     private final Map<Integer, QuestionTimer> questionTimers = new ConcurrentHashMap<>();
     private final Map<Integer, StartCountdown> startCountdowns = new ConcurrentHashMap<>();
     private final Set<Integer> leaderboardRooms = ConcurrentHashMap.newKeySet();
 
-    private record RoomConnection(int sessionId, String participantToken) {}
+    private record RoomConnection(int sessionId, String participantToken, boolean host) {}
     private record PendingJoin(int sessionId, String username, Long userId, long issuedAtNanos) {}
     public record RoomJoin(int sessionId, String roomCode, String participantToken) {}
     private record QuestionTimer(long startedAtNanos, ScheduledFuture<?> task) {}
@@ -72,9 +77,48 @@ public class QuizWebSocketController {
         this(quizService, System::nanoTime);
     }
 
-    QuizWebSocketController(QuizService quizService, LongSupplier ticketClock) {
+    QuizWebSocketController(QuizService quizService, LongSupplier nanoClock) {
         this.quizService = quizService;
-        this.ticketClock = ticketClock;
+        this.nanoClock = nanoClock;
+    }
+
+    public void startMaintenance() {
+        timer.scheduleWithFixedDelay(this::closeExpiredRooms, ROOM_CLEANUP_INTERVAL_SECONDS,
+                ROOM_CLEANUP_INTERVAL_SECONDS, TimeUnit.SECONDS);
+    }
+
+    public void stop() {
+        timer.shutdownNow();
+        try {
+            if (!timer.awaitTermination(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                log.warn("Quiz scheduler did not stop within the shutdown timeout");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    public void awaitHost(int sessionId) {
+        roomDeadlines.put(sessionId, nanoClock.getAsLong() + TimeUnit.SECONDS.toNanos(HOST_TIMEOUT_SECONDS));
+    }
+
+    private boolean roomClosing(int sessionId) {
+        Long deadline = roomDeadlines.get(sessionId);
+        return deadline != null && nanoClock.getAsLong() - deadline >= 0;
+    }
+
+    void closeExpiredRooms() {
+        for (int sessionId : roomDeadlines.keySet()) {
+            if (!roomClosing(sessionId)) continue;
+            Set<WsContext> connections = rooms.computeIfAbsent(sessionId, id -> ConcurrentHashMap.newKeySet());
+            synchronized (connections) {
+                // Host authentication and expiration must check the same deadline under the room lock.
+                if (rooms.get(sessionId) == connections && roomClosing(sessionId)) {
+                    persistRoomClosure(sessionId);
+                    if (connections.isEmpty()) rooms.remove(sessionId, connections);
+                }
+            }
+        }
     }
 
     public RoomJoin prepareRoomJoin(String roomCode, String username) {
@@ -84,7 +128,7 @@ public class QuizWebSocketController {
     public RoomJoin prepareRoomJoin(String roomCode, String username, Long userId) {
         QuizSession session = quizService.requireJoinableRoom(roomCode, username, userId);
         String participantToken = UUID.randomUUID().toString();
-        pendingJoins.put(participantToken, new PendingJoin(session.getId(), username, userId, ticketClock.getAsLong()));
+        pendingJoins.put(participantToken, new PendingJoin(session.getId(), username, userId, nanoClock.getAsLong()));
         timer.schedule(() -> pendingJoins.remove(participantToken), JOIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         return new RoomJoin(session.getId(), session.getRoomCode(), participantToken);
     }
@@ -179,10 +223,11 @@ public class QuizWebSocketController {
                 if (rooms.get(sessionId) != connections) continue;
                 try {
                     registerConnection(ctx, sessionId, participantToken, pending, connections);
+                } catch (PersistenceException e) {
+                    if (!connections.contains(ctx)) ctx.closeSession(1011, "Quiz interrupted");
+                    abortRoom(sessionId, connections, e);
                 } finally {
-                    if (connections.isEmpty() && quizService.getQuizSession(sessionId).isFinished()) {
-                        rooms.remove(sessionId);
-                    }
+                    if (connections.isEmpty()) rooms.remove(sessionId, connections);
                 }
                 return;
             }
@@ -191,15 +236,17 @@ public class QuizWebSocketController {
 
     private void registerConnection(WsContext ctx, int sessionId, String participantToken, PendingJoin pending,
                                     Set<WsContext> connections) {
-        var member = new RoomConnection(sessionId, participantToken);
-        ctx.attribute(ROOM_CONNECTION, member);
-        if (!ctx.session.isOpen()) return;
+        if (roomClosing(sessionId) || !ctx.session.isOpen()) {
+            ctx.closeSession(1008, "Room access denied");
+            return;
+        }
         // Check again under the room lock in case the participant left while waiting.
+        boolean host = false;
         try {
             ContestantQuizSession player;
             if (pending != null) {
-                if (!pendingJoins.remove(participantToken, pending)
-                        || ticketClock.getAsLong() - pending.issuedAtNanos() >= TimeUnit.SECONDS.toNanos(JOIN_TIMEOUT_SECONDS)) {
+                if (!hasOpenHost(connections) || !pendingJoins.remove(participantToken, pending)
+                        || nanoClock.getAsLong() - pending.issuedAtNanos() >= TimeUnit.SECONDS.toNanos(JOIN_TIMEOUT_SECONDS)) {
                     ctx.closeSession(1008, "Room access denied");
                     return;
                 }
@@ -210,11 +257,18 @@ public class QuizWebSocketController {
                     ctx.closeSession(1008, "Room access denied");
                     return;
                 }
+                host = player.getContestant().getId() == player.getQuizSession().getHostContestantId();
+                if (!host && !hasOpenHost(connections)) {
+                    ctx.closeSession(1008, "Room access denied");
+                    return;
+                }
+                var member = new RoomConnection(sessionId, participantToken, host);
                 if (connections.stream().anyMatch(connection -> member.equals(connection.attribute(ROOM_CONNECTION)))) {
                     ctx.closeSession(1008, player.getUser() == null ? "Room access denied" : QuizService.ACCOUNT_ALREADY_IN_ROOM);
                     return;
                 }
             }
+            ctx.attribute(ROOM_CONNECTION, new RoomConnection(sessionId, participantToken, host));
             if (player.getUser() != null) ctx.attribute(PARTICIPANT_USER_ID, player.getUser().getId());
             ctx.attribute(DELIVERED_QUESTION_IDS, new long[MAX_ROUNDS]);
         } catch (HttpResponseException e) {
@@ -222,11 +276,22 @@ public class QuizWebSocketController {
                     ? QuizService.ACCOUNT_ALREADY_IN_ROOM : "Room access denied");
             return;
         }
-        watchConnection(ctx);
         connections.add(ctx);
+        if (!ctx.session.isOpen()) {
+            connections.remove(ctx);
+            leaveQuiz(ctx.attribute(ROOM_CONNECTION), connections);
+            return;
+        }
+        if (host) roomDeadlines.remove(sessionId);
+        watchConnection(ctx);
         var lobby = quizService.getLobbyStatus(sessionId, connectedTokens(connections));
         ctx.send(message("READY", lobby));
         broadcast(sessionId, message("PARTICIPANTS_UPDATED", lobby), ctx);
+    }
+
+    private boolean hasOpenHost(Set<WsContext> connections) {
+        return connections.stream().anyMatch(connection -> connection.session.isOpen()
+                && ((RoomConnection) connection.attribute(ROOM_CONNECTION)).host());
     }
 
     private void recordConnectionActivity(WsContext ctx) {
@@ -295,12 +360,20 @@ public class QuizWebSocketController {
         stopCountdown(sessionId);
         cancelQuestionTimer(sessionId);
         leaderboardRooms.remove(sessionId);
-        rooms.remove(sessionId, connections);
-        for (WsContext connection : connections) {
+        roomDeadlines.put(sessionId, nanoClock.getAsLong());
+        var players = List.copyOf(connections);
+        connections.clear();
+        for (WsContext connection : players) {
             if (connection.session.isOpen()) connection.closeSession(1011, "Quiz interrupted");
         }
+        persistRoomClosure(sessionId);
+        rooms.remove(sessionId, connections);
+    }
+
+    private void persistRoomClosure(int sessionId) {
         try {
             quizService.abortMultiplayerQuiz(sessionId);
+            roomDeadlines.remove(sessionId);
         } catch (PersistenceException e) {
             log.warn("Could not persist the interruption of quiz {} ({})", sessionId, e.getClass().getSimpleName());
         }
@@ -383,6 +456,7 @@ public class QuizWebSocketController {
         var outcome = quizService.leaveMultiplayerQuiz(sessionId, member.participantToken());
 
         if (outcome == QuizService.LeaveOutcome.HOST_LEFT || outcome == QuizService.LeaveOutcome.NOT_ENOUGH_PLAYERS) {
+            roomDeadlines.remove(sessionId);
             stopCountdown(sessionId);
             leaderboardRooms.remove(sessionId);
             cancelQuestionTimer(sessionId);

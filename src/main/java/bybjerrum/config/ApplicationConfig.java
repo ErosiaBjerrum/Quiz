@@ -48,6 +48,7 @@ public class ApplicationConfig {
         );
 
         app.start(7070);
+        Runtime.getRuntime().addShutdownHook(Thread.ofPlatform().name("quiz-shutdown").unstarted(app::stop));
     }
 
     public Javalin createApp(
@@ -148,7 +149,10 @@ public class ApplicationConfig {
             config.routes.apiBuilder(questionRoutes.getRoutes());
             config.routes.apiBuilder(categoryRoutes.getRoutes());
             config.routes.ws("/ws/quiz/{sessionId}", webSocketController::register);
-            config.events.serverStopping(presentations::stop);
+            config.events.serverStarting(quizSessionDAO::closeAbandonedMultiplayerRooms);
+            config.events.serverStarting(webSocketController::startMaintenance);
+            config.events.serverStopped(webSocketController::stop);
+            config.events.serverStopped(presentations::stop);
         });
     }
 }

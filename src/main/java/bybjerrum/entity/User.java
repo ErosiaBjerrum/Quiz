@@ -55,10 +55,6 @@ public class User {
         return user;
     }
 
-    public boolean verifyPassword(String password) {
-        return passwordHash != null && BCrypt.checkpw(password, passwordHash);
-    }
-
     public void changeDisplayName(String displayName) {
         this.displayName = displayName;
     }

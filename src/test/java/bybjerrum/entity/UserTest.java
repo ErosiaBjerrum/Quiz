@@ -2,6 +2,7 @@
 package bybjerrum.entity;
 
 import org.junit.jupiter.api.Test;
+import org.mindrot.jbcrypt.BCrypt;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -19,13 +20,13 @@ class UserTest {
     void correctPasswordIsAccepted() {
         User user = new User("anders@example.test", "Anders", "Secret123");
 
-        assertTrue(user.verifyPassword("Secret123"));
+        assertTrue(BCrypt.checkpw("Secret123", user.getPasswordHash()));
     }
 
     @Test
     void wrongPasswordIsRejected() {
         User user = new User("anders@example.test", "Anders", "Secret123");
 
-        assertFalse(user.verifyPassword("WrongPassword"));
+        assertFalse(BCrypt.checkpw("WrongPassword", user.getPasswordHash()));
     }
 }

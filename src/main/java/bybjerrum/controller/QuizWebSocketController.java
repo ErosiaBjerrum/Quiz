@@ -547,13 +547,9 @@ public class QuizWebSocketController {
                 QuestionTimer current = questionTimers.get(sessionId);
                 if (current == null || current.startedAtNanos() != startedAtNanos) return;
                 try {
-                    QuizSession session = quizService.getQuizSession(sessionId);
-
-                    if (session.getPhase() == QuizPhase.QUESTION
-                            && session.getCurrentQuestionIndex() == questionIndex) {
-                        finishAndBroadcastQuestion(sessionId);
-                    }
-
+                    var feedback = quizService.finishMultiplayerQuestionOnTimeout(sessionId, questionIndex);
+                    cancelQuestionTimer(sessionId);
+                    if (feedback != null) broadcastQuestionFeedback(sessionId, feedback);
                 } catch (PersistenceException e) {
                     abortRoom(sessionId, connections, e);
                 }
@@ -573,6 +569,10 @@ public class QuizWebSocketController {
 
         var feedback = quizService.finishMultiplayerQuestion(sessionId);
         cancelQuestionTimer(sessionId);
+        broadcastQuestionFeedback(sessionId, feedback);
+    }
+
+    private void broadcastQuestionFeedback(int sessionId, QuizService.RoundFeedback feedback) {
         NextAction action = nextAction(feedback.current(), feedback.total());
         broadcast(sessionId, null, connection -> {
             RoomConnection member = connection.attribute(ROOM_CONNECTION);

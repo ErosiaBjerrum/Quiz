@@ -499,6 +499,14 @@ public class QuizService {
         return quizSessionDAO.withLockedRoomParticipants(sessionId, this::scoreMultiplayerQuestion);
     }
 
+    public RoundFeedback finishMultiplayerQuestionOnTimeout(int sessionId, int questionIndex) {
+        return quizSessionDAO.withLockedRoomParticipants(sessionId, (session, participants) -> {
+            if (session == null || session.getPhase() != QuizPhase.QUESTION
+                    || session.getCurrentQuestionIndex() != questionIndex) return null;
+            return scoreMultiplayerQuestion(session, participants);
+        });
+    }
+
     private RoundFeedback scoreMultiplayerQuestion(QuizSession session, List<ContestantQuizSession> participants) {
         if (session == null || session.getPhase() != QuizPhase.QUESTION) {
             throw new BadRequestResponse("Question is not active");

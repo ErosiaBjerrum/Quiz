@@ -808,6 +808,40 @@ class QuizWebSocketControllerTest {
     }
 
     @Test
+    void simultaneousRoomsBothCompleteCountdownAndExpireTheirQuestions() throws Exception {
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            var first = createRoom(http);
+            var second = createRoom(http);
+            int firstId = first.path("sessionId").asInt();
+            int secondId = second.path("sessionId").asInt();
+            try (QuizSocket firstHost = new QuizSocket(http, firstId);
+                 QuizSocket firstGuest = new QuizSocket(http, firstId);
+                 QuizSocket secondHost = new QuizSocket(http, secondId);
+                 QuizSocket secondGuest = new QuizSocket(http, secondId)) {
+                firstHost.authenticate(ticket(first));
+                secondHost.authenticate(ticket(second));
+                firstGuest.authenticate(join(http, first.path("roomCode").asText(), "Gæst"));
+                secondGuest.authenticate(join(http, second.path("roomCode").asText(), "Gæst"));
+                sendTogether(new SocketCommand(firstHost, "START"), new SocketCommand(secondHost, "START"));
+
+                firstHost.awaitCountdown(5);
+                secondHost.awaitCountdown(5);
+                long firstDeadline = firstHost.await("QUESTION").path("deadline").asLong();
+                long secondDeadline = secondHost.await("QUESTION").path("deadline").asLong();
+                Thread.sleep(Math.max(0, Math.min(firstDeadline, secondDeadline) - System.currentTimeMillis() - 1_000));
+                for (QuizSocket player : List.of(firstHost, secondHost, firstGuest, secondGuest)) {
+                    assertFalse(player.await("FEEDBACK").path("correct").asBoolean());
+                }
+                assertTrue(System.currentTimeMillis() - Math.max(firstDeadline, secondDeadline) < 5_000,
+                        "Both rooms must receive timeout feedback promptly");
+                var sessions = new QuizSessionDAO(emf);
+                assertEquals(QuizPhase.RESULT, sessions.getById(firstId).getPhase());
+                assertEquals(QuizPhase.RESULT, sessions.getById(secondId).getPhase());
+            }
+        }
+    }
+
+    @Test
     void answersAtTheDeadlineFinalizeTheRoundOnlyOnce() throws Exception {
         try (HttpClient http = HttpClient.newHttpClient()) {
             JsonNode room = createRoom(http);

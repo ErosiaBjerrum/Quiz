@@ -417,7 +417,10 @@ class QuizServiceTest {
         quizService.submitMultiplayerAnswer(
                 session.getId(), player.getParticipantToken(), wrongId, 0);
 
-        quizService.finishMultiplayerQuestion(session.getId());
+        assertNull(quizService.finishMultiplayerQuestionOnTimeout(session.getId(), 1));
+        assertEquals(QuizPhase.QUESTION, quizService.getQuizSession(session.getId()).getPhase());
+        assertNotNull(quizService.finishMultiplayerQuestionOnTimeout(session.getId(), 0));
+        assertNull(quizService.finishMultiplayerQuestionOnTimeout(session.getId(), 0));
 
         assertEquals(List.of(new QuizService.Standing("Host", 2, 1),
                 new QuizService.Standing("Player2", 0, 2)), quizService.getMultiplayerStandings(session.getId()));

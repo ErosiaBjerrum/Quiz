@@ -10,8 +10,11 @@ import jakarta.persistence.EntityManagerFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.hibernate.SessionFactory;
+import java.time.Clock;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -32,8 +35,11 @@ class QuizServiceTest {
         var host = quizService.createMultiplayerRoomWithFilters(
                 displayName, 5, List.of(Difficulty.EASY), List.of(), null);
         int id = host.getQuizSession().getId();
-        var second = quizService.joinMultiplayerRoom(id, "peterlangtnavnx", UUID.randomUUID().toString(), true);
-        var third = quizService.joinMultiplayerRoom(id, displayName, UUID.randomUUID().toString(), true);
+        var users = new UserDAO(HibernateConfig.getEntityManagerFactoryForTest());
+        var secondAccount = users.createUser("second@example.test", "peterlangtnavnx", "test-password");
+        var thirdAccount = users.createGoogleUser("third@example.test", displayName, "test-subject");
+        var second = quizService.joinMultiplayerRoom(id, "peterlangtnavnx", UUID.randomUUID().toString(), secondAccount.getId());
+        var third = quizService.joinMultiplayerRoom(id, displayName, UUID.randomUUID().toString(), thirdAccount.getId());
 
         assertEquals(displayName, host.getContestant().getUsername());
         assertEquals("peterlangtn (2)", second.getContestant().getUsername());
@@ -55,15 +61,15 @@ class QuizServiceTest {
         CategoryDAO categoryDAO = new CategoryDAO(emf);
         QuestionDAO questionDAO = new QuestionDAO(emf);
 
-        ContestantDAO contestantDAO = new ContestantDAO(emf);
         quizSessionDAO = new QuizSessionDAO(emf);
         participationDAO = new ContestantQuizSessionDAO(emf);
 
         quizService = new QuizService(
-                contestantDAO,
                 quizSessionDAO,
                 participationDAO,
-                questionDAO
+                questionDAO,
+                new PersonalizedQuestionSelection(new QuestionHistoryDAO(emf), Clock.systemUTC()),
+                new QuestionPresentationService(new QuestionHistoryDAO(emf), Clock.systemUTC())
         );
 
         Category category =
@@ -301,6 +307,7 @@ class QuizServiceTest {
         assertEquals(4, session.getRoomCode().length());
         assertEquals(QuizPhase.LOBBY, session.getPhase());
         assertEquals(ScoringMode.CLASSIC, session.getScoringMode());
+        assertTrue(quizSessionDAO.getById(session.getId()).getQuestions().isEmpty());
 
         ContestantQuizSession player = joinPlayer(session);
 
@@ -371,7 +378,8 @@ class QuizServiceTest {
         ContestantQuizSession player = joinPlayer(session);
 
         Question question = quizService.startMultiplayerQuiz(
-                session.getId(), host.getParticipantToken(), Set.of(host.getParticipantToken(), player.getParticipantToken()));
+                session.getId(), host.getParticipantToken(), Set.of(host.getParticipantToken(), player.getParticipantToken()))
+                .getQuestions().getFirst();
 
         long correctId = optionId(session.getId(), question, true);
         long wrongId = optionId(session.getId(), question, false);
@@ -398,7 +406,8 @@ class QuizServiceTest {
         var bo = quizService.joinMultiplayerRoom(sessionId, "Bo", UUID.randomUUID().toString());
         var dia = quizService.joinMultiplayerRoom(sessionId, "Dia", UUID.randomUUID().toString());
         var first = quizService.startMultiplayerQuiz(sessionId, host.getParticipantToken(),
-                Set.of(host.getParticipantToken(), ada.getParticipantToken(), bo.getParticipantToken(), dia.getParticipantToken()));
+                Set.of(host.getParticipantToken(), ada.getParticipantToken(), bo.getParticipantToken(), dia.getParticipantToken()))
+                .getQuestions().getFirst();
         long firstAnswer = optionId(sessionId, first, true);
         for (var player : List.of(host, ada, bo)) {
             quizService.submitMultiplayerAnswer(sessionId, player.getParticipantToken(), firstAnswer, 100);
@@ -424,7 +433,8 @@ class QuizServiceTest {
         ContestantQuizSession player = joinPlayer(session);
 
         Question question = quizService.startMultiplayerQuiz(
-                session.getId(), host.getParticipantToken(), Set.of(host.getParticipantToken(), player.getParticipantToken()));
+                session.getId(), host.getParticipantToken(), Set.of(host.getParticipantToken(), player.getParticipantToken()))
+                .getQuestions().getFirst();
 
         long correctId = optionId(session.getId(), question, true);
 
@@ -443,6 +453,59 @@ class QuizServiceTest {
         quizService.finishMultiplayerQuestion(session.getId());
         assertEquals(List.of(new QuizService.Standing("Host", 1_000, 1),
                 new QuizService.Standing("Player2", 500, 2)), quizService.getMultiplayerStandings(session.getId()));
+    }
+
+    @Test
+    void waitingAdmissionAndSecondStartSeeTheCommittedPhase() throws Exception {
+        var host = quizService.createMultiplayerRoomWithFilters("Host", 5, List.of(Difficulty.EASY), List.of(), null);
+        var room = host.getQuizSession();
+        int sessionId = room.getId();
+        var player = joinPlayer(room);
+        var tokens = Set.of(host.getParticipantToken(), player.getParticipantToken());
+        var selecting = new CountDownLatch(1);
+        var finishSelection = new CompletableFuture<Void>();
+        var emf = HibernateConfig.getEntityManagerFactoryForTest();
+        try (var executor = Executors.newFixedThreadPool(3)) {
+            var first = executor.submit(() -> quizSessionDAO.startMultiplayerRoom(sessionId, tokens, (em, session, players) -> {
+                selecting.countDown();
+                finishSelection.orTimeout(10, TimeUnit.SECONDS).join();
+                return new QuestionDAO(emf).getQuestionsForFilters(em, session.getDifficultyFilters(), session.getCategoryFilters());
+            }));
+            assertTrue(selecting.await(5, TimeUnit.SECONDS));
+            var second = executor.submit(() -> quizService.startMultiplayerQuiz(sessionId, host.getParticipantToken(), tokens));
+            var joining = executor.submit(() -> quizService.joinMultiplayerRoom(sessionId, "Late player", UUID.randomUUID().toString()));
+            try {
+                awaitWaitingRoomTransactions(emf.unwrap(SessionFactory.class));
+            } finally {
+                finishSelection.complete(null);
+            }
+
+            var started = first.get(5, TimeUnit.SECONDS);
+            var startFailure = assertThrows(ExecutionException.class, () -> second.get(5, TimeUnit.SECONDS));
+            assertEquals("Quizzen er allerede startet.", startFailure.getCause().getMessage());
+            var joinFailure = assertThrows(ExecutionException.class, () -> joining.get(5, TimeUnit.SECONDS));
+            assertEquals("ROOM_ALREADY_STARTED",
+                    assertInstanceOf(HttpResponseException.class, joinFailure.getCause()).getDetails().get("code"));
+            assertEquals(2, participationDAO.getAllBySessionId(sessionId).size());
+            var saved = quizSessionDAO.getById(sessionId);
+            assertEquals(QuizPhase.QUESTION, saved.getPhase());
+            assertEquals(5, saved.getQuestions().size());
+            assertEquals(started.getQuestions().stream().map(Question::getId).toList(),
+                    saved.getQuestions().stream().map(Question::getId).toList());
+        }
+    }
+
+    private void awaitWaitingRoomTransactions(SessionFactory database) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        do {
+            long waiting = database.fromSession(em -> em.createNativeQuery("""
+                    SELECT count(*) FROM pg_stat_activity
+                    WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%quizsession%'
+                    """, Long.class).getSingleResult());
+            if (waiting >= 2) return;
+            Thread.sleep(10);
+        } while (System.nanoTime() < deadline);
+        fail("The second start and the admission did not both wait for the room lock");
     }
 
 

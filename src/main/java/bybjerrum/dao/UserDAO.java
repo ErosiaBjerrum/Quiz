@@ -1,12 +1,15 @@
 
 package bybjerrum.dao;
 
+import bybjerrum.entity.ContestantQuizSession;
 import bybjerrum.entity.User;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
 import jakarta.persistence.LockModeType;
 import lombok.RequiredArgsConstructor;
 import org.hibernate.SessionFactory;
+
+import java.util.List;
 
 @RequiredArgsConstructor
 public class UserDAO {
@@ -69,8 +72,42 @@ public class UserDAO {
             db.createMutationQuery("delete from RefreshSession s where s.user.id = :userId")
                     .setParameter("userId", userId)
                     .executeUpdate();
+            db.createMutationQuery("delete from UserQuestionHistory h where h.id.userId = :userId")
+                    .setParameter("userId", userId)
+                    .executeUpdate();
+
+            // Room order serializes overlapping deletions. Admission and quiz start use the same room lock.
+            var sessionIds = db.createNativeQuery("""
+                    SELECT q.id FROM quizsession q
+                    WHERE EXISTS (
+                        SELECT 1 FROM contestantquizsession p WHERE p.quizsession_id = q.id AND p.user_id = :userId
+                    )
+                    ORDER BY q.id FOR UPDATE
+                    """, Integer.class)
+                    .setParameter("userId", userId)
+                    .getResultList();
+            for (int sessionId : sessionIds) {
+                var players = ContestantQuizSessionDAO.getAllBySessionId(db, sessionId);
+                String name = anonymousName(players);
+                players.stream()
+                        .filter(player -> player.getUser() != null && userId.equals(player.getUser().getId()))
+                        .forEach(player -> player.getContestant().setUsername(name));
+            }
+            db.createMutationQuery("update ContestantQuizSession p set p.user = null where p.user.id = :userId")
+                    .setParameter("userId", userId)
+                    .executeUpdate();
             db.remove(user);
         });
+    }
+
+    private static String anonymousName(List<ContestantQuizSession> players) {
+        var names = players.stream().map(player -> player.getContestant().getUsername())
+                .filter(name -> name != null).map(String::strip).toList();
+        String candidate = "Anonym 1";
+        for (int number = 2; names.stream().anyMatch(candidate::equalsIgnoreCase); number++) {
+            candidate = "Anonym " + number;
+        }
+        return candidate;
     }
 
 }

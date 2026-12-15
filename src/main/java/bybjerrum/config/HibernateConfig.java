@@ -53,7 +53,7 @@ public class HibernateConfig {
         }
     }
 
-    private static void getAnnotationConfiguration(Configuration configuration) {
+    static void getAnnotationConfiguration(Configuration configuration) {
         configuration.addAnnotatedClass(Question.class);
         configuration.addAnnotatedClass(Answer.class);
         configuration.addAnnotatedClass(Category.class);
@@ -62,6 +62,8 @@ public class HibernateConfig {
         configuration.addAnnotatedClass(ContestantQuizSession.class);
         configuration.addAnnotatedClass(User.class);
         configuration.addAnnotatedClass(RefreshSession.class);
+        configuration.addAnnotatedClass(UserQuestionHistory.class);
+        configuration.addAnnotatedClass(QuizQuestionReceipt.class);
     }
 
     private static EntityManagerFactory createEMF() {

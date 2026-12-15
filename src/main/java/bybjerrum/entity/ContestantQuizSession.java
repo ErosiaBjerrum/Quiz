@@ -6,6 +6,8 @@ import lombok.Setter;
 import lombok.NoArgsConstructor;
 
 @Entity
+@Table(uniqueConstraints = @UniqueConstraint(
+        name = "uq_quiz_participation_user", columnNames = {"quizSession_id", "user_id"}))
 @Getter
 @Setter
 @NoArgsConstructor
@@ -20,6 +22,10 @@ public class ContestantQuizSession {
 
     @ManyToOne
     private QuizSession quizSession;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "user_id", foreignKey = @ForeignKey(name = "fk_quiz_participation_user"))
+    private User user;
 
     private int score;
 

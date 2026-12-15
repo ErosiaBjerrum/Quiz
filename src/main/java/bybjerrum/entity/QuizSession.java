@@ -5,7 +5,9 @@ import lombok.Getter;
 import lombok.Setter;
 import lombok.NoArgsConstructor;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 @Entity
 @Getter
@@ -24,6 +26,22 @@ public class QuizSession {
 
     @ManyToOne
     private Category category;
+
+    @ManyToMany
+    @JoinTable(name = "quiz_session_category_filter",
+            joinColumns = @JoinColumn(name = "quiz_session_id"),
+            inverseJoinColumns = @JoinColumn(name = "category_id"),
+            foreignKey = @ForeignKey(name = "fk_quiz_category_filter_session"),
+            inverseForeignKey = @ForeignKey(name = "fk_quiz_category_filter_category"))
+    private Set<Category> categoryFilters = new HashSet<>();
+
+    @ElementCollection
+    @CollectionTable(name = "quiz_session_difficulty_filter",
+            joinColumns = @JoinColumn(name = "quiz_session_id"),
+            foreignKey = @ForeignKey(name = "fk_quiz_difficulty_filter_session"))
+    @Enumerated(EnumType.STRING)
+    @Column(name = "difficulty", nullable = false)
+    private Set<Difficulty> difficultyFilters = new HashSet<>();
 
     @ManyToMany
     @OrderColumn

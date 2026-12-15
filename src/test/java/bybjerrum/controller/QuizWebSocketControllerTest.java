@@ -3,22 +3,32 @@ package bybjerrum.controller;
 import bybjerrum.config.ApplicationConfig;
 import bybjerrum.config.HibernateConfig;
 import bybjerrum.dao.CategoryDAO;
-import bybjerrum.dao.ContestantDAO;
 import bybjerrum.dao.ContestantQuizSessionDAO;
 import bybjerrum.dao.QuestionDAO;
+import bybjerrum.dao.QuestionHistoryDAO;
 import bybjerrum.dao.QuizSessionDAO;
+import bybjerrum.dao.UserDAO;
 import bybjerrum.entity.Answer;
 import bybjerrum.entity.Category;
+import bybjerrum.entity.Contestant;
+import bybjerrum.entity.ContestantQuizSession;
 import bybjerrum.entity.Difficulty;
 import bybjerrum.entity.Question;
 import bybjerrum.entity.QuizPhase;
+import bybjerrum.entity.QuizSession;
+import bybjerrum.entity.User;
+import bybjerrum.entity.UserQuestionHistory;
 import bybjerrum.provider.QuestionProvider;
+import bybjerrum.security.AuthSessions;
 import bybjerrum.security.TokenService;
 import bybjerrum.service.QuizService;
+import bybjerrum.service.PersonalizedQuestionSelection;
+import bybjerrum.service.QuestionPresentationService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.javalin.Javalin;
 import jakarta.persistence.EntityManagerFactory;
+import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.AfterEach;
 import java.io.IOException;
@@ -30,15 +40,20 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.WebSocket;
+import java.time.Clock;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -48,6 +63,7 @@ class QuizWebSocketControllerTest {
     private Javalin app;
     private EntityManagerFactory emf;
     private QuizWebSocketController cleanupController;
+    private final AtomicLong ticketClock = new AtomicLong();
     private final ObjectMapper json = new ObjectMapper();
 
     @BeforeEach
@@ -66,9 +82,11 @@ class QuizWebSocketControllerTest {
 
         app = new ApplicationConfig()
                 .createApp(emf, testProvider, new TokenService("test-secret"));
-        QuizService service = new QuizService(new ContestantDAO(emf), new QuizSessionDAO(emf),
-                new ContestantQuizSessionDAO(emf), new QuestionDAO(emf));
-        cleanupController = new QuizWebSocketController(service);
+        QuizService service = new QuizService(new QuizSessionDAO(emf),
+                new ContestantQuizSessionDAO(emf), new QuestionDAO(emf),
+                new PersonalizedQuestionSelection(new QuestionHistoryDAO(emf), Clock.systemUTC()),
+                new QuestionPresentationService(new QuestionHistoryDAO(emf), Clock.systemUTC()));
+        cleanupController = new QuizWebSocketController(service, ticketClock::get);
         app.ws("/cleanup-test/{sessionId}", cleanupController::register);
         app.start(0);
     }
@@ -81,6 +99,142 @@ class QuizWebSocketControllerTest {
             }
         } finally {
             HibernateConfig.shutdownTestEmf();
+        }
+    }
+
+    @Test
+    void quizParticipationUsesTheAuthenticatedAccountAndAllowsSeparateSessions() throws Exception {
+        var users = new UserDAO(emf);
+        User email = users.createUser("email@example.test", "Samme navn", "test-password");
+        User google = users.createGoogleUser("google@example.test", "Samme navn", "test-subject");
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            String emailToken = accountToken(email);
+            String googleToken = accountToken(google);
+            var solo = post(http, "/quizzes", settings(), 201, emailToken);
+            var googleSolo = post(http, "/quizzes", settings(), 201, googleToken);
+            var guestSolo = post(http, "/quizzes", settings(), 201);
+            var room = post(http, "/quizzes/rooms", settings(), 201, emailToken);
+            var otherRoom = post(http, "/quizzes/rooms", settings(), 201, emailToken);
+            assertEquals(email.getId(), participantUserId(ticket(solo)));
+            assertEquals(google.getId(), participantUserId(ticket(googleSolo)));
+            assertNull(participantUserId(ticket(guestSolo)));
+            assertEquals(email.getId(), participantUserId(ticket(room)));
+            assertEquals(email.getId(), participantUserId(ticket(otherRoom)));
+            var rejectedRequest = new HashMap<>(settings());
+            rejectedRequest.put("userId", google.getId());
+            post(http, "/quizzes", rejectedRequest, 400);
+
+            var googleJoin = post(http, "/quizzes/rooms/join", joinSettings(room), 200, googleToken);
+            var guestJoin = post(http, "/quizzes/rooms/join", joinSettings(room), 200);
+            try (QuizSocket host = new QuizSocket(http, room.path("sessionId").asInt());
+                 QuizSocket second = new QuizSocket(http, room.path("sessionId").asInt());
+                 QuizSocket guest = new QuizSocket(http, room.path("sessionId").asInt())) {
+                host.authenticate(ticket(room));
+                assertEquals(roster(List.of("Samme navn", "Samme navn (2)"), true), second.authenticate(ticket(googleJoin)));
+                guest.authenticate(ticket(guestJoin));
+                assertEquals(google.getId(), participantUserId(ticket(googleJoin)));
+                assertNull(participantUserId(ticket(guestJoin)));
+            }
+        }
+    }
+
+    @Test
+    void rejectsDuplicateAccountForTheHostAndForConcurrentJoins() throws Exception {
+        var users = new UserDAO(emf);
+        User owner = users.createUser("host@example.test", "Vært", "test-password");
+        User player = users.createUser("other@example.test", "Spiller", "test-password");
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            String ownerToken = accountToken(owner);
+            var room = post(http, "/quizzes/rooms", settings(), 201, ownerToken);
+            var hostAgain = post(http, "/quizzes/rooms/join", joinSettings(room), 409, ownerToken);
+            assertEquals(QuizService.ACCOUNT_ALREADY_IN_ROOM, hostAgain.path("code").asText());
+            assertEquals("Din konto deltager allerede i dette quizrum.", hostAgain.path("msg").asText());
+
+            String playerToken = accountToken(player);
+            var firstRequest = postRequest("/quizzes/rooms/join", joinSettings(room), playerToken);
+            var secondRequest = postRequest("/quizzes/rooms/join", joinSettings(room), accountToken(player));
+            var go = new CompletableFuture<Void>();
+            var producerOne = go.thenComposeAsync(ignored -> http.sendAsync(firstRequest, HttpResponse.BodyHandlers.ofString()));
+            var producerTwo = go.thenComposeAsync(ignored -> http.sendAsync(secondRequest, HttpResponse.BodyHandlers.ofString()));
+            go.complete(null);
+            var firstTicket = producerOne.get(5, TimeUnit.SECONDS);
+            var secondTicket = producerTwo.get(5, TimeUnit.SECONDS);
+            assertEquals(200, firstTicket.statusCode());
+            assertEquals(200, secondTicket.statusCode());
+            String firstToken = ticket(json.readTree(firstTicket.body()));
+            String secondToken = ticket(json.readTree(secondTicket.body()));
+            int sessionId = room.path("sessionId").asInt();
+            try (QuizSocket host = new QuizSocket(http, sessionId);
+                 QuizSocket first = new QuizSocket(http, sessionId);
+                 QuizSocket second = new QuizSocket(http, sessionId);
+                 QuizSocket duplicateHostSocket = new QuizSocket(http, sessionId)) {
+                host.authenticate(ticket(room));
+                duplicateHostSocket.send("AUTH:" + ticket(room));
+                assertEquals(QuizService.ACCOUNT_ALREADY_IN_ROOM, duplicateHostSocket.rejectionReason());
+                sendTogether(new SocketCommand(first, "AUTH:" + firstToken), new SocketCommand(second, "AUTH:" + secondToken));
+                boolean firstAdmitted = first.wasAdmitted();
+                assertNotEquals(firstAdmitted, second.wasAdmitted());
+                assertEquals(QuizService.ACCOUNT_ALREADY_IN_ROOM, (firstAdmitted ? second : first).rejectionReason());
+                assertEquals(player.getId(), participantUserId(firstAdmitted ? firstToken : secondToken));
+                assertEquals(2, new ContestantQuizSessionDAO(emf).getAllBySessionId(sessionId).size());
+                assertEquals(QuizService.ACCOUNT_ALREADY_IN_ROOM,
+                        post(http, "/quizzes/rooms/join", joinSettings(room), 409, playerToken).path("code").asText());
+            }
+        }
+    }
+
+    @Test
+    void accountCanReturnBeforeStartButOldAndUnusedTicketsAreRejectedAfterStart() throws Exception {
+        User player = new UserDAO(emf).createUser("returning@example.test", "Spiller", "test-password");
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            String token = accountToken(player);
+            var room = createRoom(http);
+            int sessionId = room.path("sessionId").asInt();
+            try (QuizSocket host = new QuizSocket(http, sessionId);
+                 QuizSocket initial = new QuizSocket(http, sessionId);
+                 QuizSocket returning = new QuizSocket(http, sessionId);
+                 QuizSocket late = new QuizSocket(http, sessionId);
+                 QuizSocket reconnecting = new QuizSocket(http, sessionId)) {
+                host.authenticate(ticket(room));
+                String original = ticket(post(http, "/quizzes/rooms/join", joinSettings(room), 200, token));
+                initial.authenticate(original);
+                host.await("PARTICIPANTS_UPDATED", data -> data.path("canStart").asBoolean());
+                initial.closeGracefully();
+                host.await("PARTICIPANTS_UPDATED", data -> !data.path("canStart").asBoolean());
+                assertNull(new ContestantQuizSessionDAO(emf).getByToken(original));
+                String next = ticket(post(http, "/quizzes/rooms/join", joinSettings(room), 200, token));
+                returning.authenticate(next);
+                String unused = join(http, room.path("roomCode").asText(), "Sen gæst");
+                host.send("START");
+                host.await("COUNTDOWN");
+                late.send("AUTH:" + unused);
+                late.assertRoomAccessDenied();
+                reconnecting.send("AUTH:" + next);
+                reconnecting.assertRoomAccessDenied();
+                assertEquals("ROOM_ALREADY_STARTED",
+                        post(http, "/quizzes/rooms/join", joinSettings(room), 400, token).path("code").asText());
+            }
+        }
+    }
+
+    @Test
+    void rejectsAnExpiredJoinTicketEvenBeforeScheduledCleanup() throws Exception {
+        User player = new UserDAO(emf).createUser("expired@example.test", "Spiller", "test-password");
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            var room = createRoom(http);
+            int sessionId = room.path("sessionId").asInt();
+            String roomCode = room.path("roomCode").asText();
+            try (QuizSocket host = roomCleanupSocket(http, sessionId);
+                 QuizSocket expired = roomCleanupSocket(http, sessionId);
+                 QuizSocket fresh = roomCleanupSocket(http, sessionId)) {
+                host.authenticate(ticket(room));
+                String oldToken = cleanupController.prepareRoomJoin(roomCode, "Spiller", player.getId()).participantToken();
+                ticketClock.set(TimeUnit.SECONDS.toNanos(30));
+                expired.send("AUTH:" + oldToken);
+                expired.assertRoomAccessDenied();
+                assertNull(new ContestantQuizSessionDAO(emf).getByToken(oldToken));
+                fresh.authenticate(cleanupController.prepareRoomJoin(roomCode, "Spiller", player.getId()).participantToken());
+            }
         }
     }
 
@@ -181,7 +335,7 @@ class QuizWebSocketControllerTest {
                 assertEquals(1, new ContestantQuizSessionDAO(emf).getAllBySessionId(sessionId).size());
                 host.assertNoRoomEvents();
                 host.send("START");
-                assertEquals("Not enough players to start the quiz", host.nextMessage("ERROR").path("message").asText());
+                assertEquals("Der skal være mindst 2 spillere for at starte.", host.nextMessage("ERROR").path("message").asText());
 
                 String retryToken = join(http, roomCode, "Gæst");
                 String lateToken = join(http, roomCode, "Sen gæst");
@@ -317,6 +471,9 @@ class QuizWebSocketControllerTest {
                             new SocketCommand(waiting, "AUTH:" + waitingToken));
 
                     host.awaitCountdown(5);
+                    var started = new QuizSessionDAO(emf).getById(sessionId);
+                    assertEquals(QuizPhase.QUESTION, started.getPhase());
+                    assertEquals(5, started.getQuestions().size());
                     boolean admitted = waiting.wasAdmitted();
                     if (admitted) {
                         assertEquals(5, waiting.await("COUNTDOWN").path("seconds").asInt());
@@ -332,6 +489,141 @@ class QuizWebSocketControllerTest {
                     host.closeGracefully();
                     guest.await("HOST_LEFT");
                 }
+            }
+        }
+    }
+
+    @Test
+    void hostCanStartWhileTheirAccountIsBeingDeleted() throws Exception {
+        var hostUser = new UserDAO(emf).createUser("starting-host@example.test", "Vært", "test-password");
+        String access = accountToken(hostUser);
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            var room = post(http, "/quizzes/rooms", settings(), 201, access);
+            int sessionId = room.path("sessionId").asInt();
+            String guestToken = join(http, room.path("roomCode").asText(), "Gæst");
+            try (QuizSocket host = new QuizSocket(http, sessionId);
+                 QuizSocket guest = new QuizSocket(http, sessionId)) {
+                host.authenticate(ticket(room));
+                guest.authenticate(guestToken);
+                var deletion = http.sendAsync(deleteAccountRequest(access), HttpResponse.BodyHandlers.discarding());
+                host.send("START");
+                assertEquals(204, deletion.get(10, TimeUnit.SECONDS).statusCode());
+                host.awaitCountdown(1);
+                var question = host.await("QUESTION").path("question");
+                guest.await("QUESTION");
+                assertNull(participantUserId(ticket(room)));
+                assertEquals(List.of("Anonym 1", "Gæst"), json.convertValue(get(http,
+                        "/quizzes/rooms/" + sessionId + "/participants", ticket(room)), List.class));
+                host.send("ANSWER:" + answerId(question, "Rigtigt"));
+                host.await("ANSWER_RECEIVED");
+            }
+        }
+    }
+
+    @Test
+    void startUsesHistoryFromBothConnectedAccountsAndExcludesThePlayerWhoLeft() throws Exception {
+        var users = new UserDAO(emf);
+        var hostUser = users.createUser("history-host@example.test", "Vært", "test-password");
+        var playerUser = users.createGoogleUser("history-player@example.test", "Registreret", "stage4-player");
+        var leavingUser = users.createUser("history-leaving@example.test", "Forlader", "test-password");
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            JsonNode room = post(http, "/quizzes/rooms", settings(), 201, accountToken(hostUser));
+            int sessionId = room.path("sessionId").asInt();
+            assertTrue(new QuizSessionDAO(emf).getById(sessionId).getQuestions().isEmpty());
+            String playerToken = ticket(post(http, "/quizzes/rooms/join", joinSettings(room), 200, accountToken(playerUser)));
+            String leavingToken = ticket(post(http, "/quizzes/rooms/join", joinSettings(room), 200, accountToken(leavingUser)));
+            String guestToken = join(http, room.path("roomCode").asText(), "Gæst");
+
+            var unseen = emf.unwrap(SessionFactory.class).fromTransaction(em -> {
+                var questions = em.createQuery("FROM Question ORDER BY id", Question.class).getResultList();
+                Instant seenAt = Instant.now();
+                for (int i = 0; i < questions.size(); i++) {
+                    User account = i < 3 ? hostUser : (i < 5 ? playerUser : leavingUser);
+                    em.persist(new UserQuestionHistory(em.getReference(User.class, account.getId()), questions.get(i),
+                            seenAt, i < 5 ? 1 : 10));
+                }
+                return Set.copyOf(questions.subList(5, 10).stream().map(Question::getId).toList());
+            });
+
+            try (QuizSocket host = new QuizSocket(http, sessionId);
+                 QuizSocket player = new QuizSocket(http, sessionId);
+                 QuizSocket leaving = new QuizSocket(http, sessionId);
+                 QuizSocket guest = new QuizSocket(http, sessionId)) {
+                host.authenticate(ticket(room));
+                player.authenticate(playerToken);
+                host.nextMessage("PARTICIPANTS_UPDATED");
+                leaving.authenticate(leavingToken);
+                host.nextMessage("PARTICIPANTS_UPDATED");
+                guest.authenticate(guestToken);
+                host.nextMessage("PARTICIPANTS_UPDATED");
+                leaving.closeGracefully();
+                assertEquals(roster(List.of("Vært", "Registreret", "Gæst"), true),
+                        host.nextMessage("PARTICIPANTS_UPDATED"));
+
+                host.send("START");
+                host.awaitCountdown(5);
+                var selected = new QuizSessionDAO(emf).getById(sessionId).getQuestions();
+                assertEquals(unseen, Set.copyOf(selected.stream().map(Question::getId).toList()));
+                assertEquals(5, selected.size());
+            }
+        }
+    }
+
+    @Test
+    void failedStartKeepsLobbyOpenAndAllowsRetryAfterShortageAndDatabaseRollback() throws Exception {
+        var database = emf.unwrap(SessionFactory.class);
+        var rooms = new QuizSessionDAO(emf);
+        var participation = new ContestantQuizSessionDAO(emf);
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            JsonNode room = createRoom(http);
+            int sessionId = room.path("sessionId").asInt();
+            String guestToken = join(http, room.path("roomCode").asText(), "Gæst");
+            try (QuizSocket host = new QuizSocket(http, sessionId); QuizSocket guest = new QuizSocket(http, sessionId)) {
+                host.authenticate(ticket(room));
+                guest.authenticate(guestToken);
+                host.nextMessage("PARTICIPANTS_UPDATED");
+                database.inTransaction(em -> {
+                    var absent = new Contestant("Inaktiv");
+                    em.persist(absent);
+                    em.persist(new ContestantQuizSession(absent, em.getReference(QuizSession.class, sessionId)));
+                    em.createMutationQuery("UPDATE Question q SET q.difficulty = :difficulty WHERE q.id > 4")
+                            .setParameter("difficulty", Difficulty.MEDIUM).executeUpdate();
+                });
+
+                host.send("START");
+                assertEquals("Der er ikke længere nok spørgsmål til de valgte filtre.",
+                        host.nextMessage("ERROR").path("message").asText());
+                host.assertNoRoomEvents();
+                guest.assertNoRoomEvents();
+                assertEquals(QuizPhase.LOBBY, rooms.getById(sessionId).getPhase());
+                assertTrue(rooms.getById(sessionId).getQuestions().isEmpty());
+                assertEquals(3, participation.getAllBySessionId(sessionId).size());
+
+                database.inTransaction(em -> {
+                    em.createMutationQuery("UPDATE Question q SET q.difficulty = :difficulty")
+                            .setParameter("difficulty", Difficulty.EASY).executeUpdate();
+                    em.createNativeMutationQuery("""
+                            ALTER TABLE quizsession_question
+                            ADD CONSTRAINT test_reject_fifth_question CHECK (questions_order < 4)
+                            """).executeUpdate();
+                });
+                host.send("START");
+                assertEquals("Quizzen kunne ikke startes. Prøv igen.", host.nextMessage("ERROR").path("message").asText());
+                host.assertNoRoomEvents();
+                guest.assertNoRoomEvents();
+                assertEquals(QuizPhase.LOBBY, rooms.getById(sessionId).getPhase());
+                assertTrue(rooms.getById(sessionId).getQuestions().isEmpty());
+                assertEquals(3, participation.getAllBySessionId(sessionId).size());
+
+                database.inTransaction(em -> em.createNativeMutationQuery("""
+                        ALTER TABLE quizsession_question DROP CONSTRAINT test_reject_fifth_question
+                        """).executeUpdate());
+                host.send("START");
+                assertEquals(5, host.nextMessage("COUNTDOWN").path("seconds").asInt());
+                assertEquals(5, guest.nextMessage("COUNTDOWN").path("seconds").asInt());
+                assertEquals(QuizPhase.QUESTION, rooms.getById(sessionId).getPhase());
+                assertEquals(5, rooms.getById(sessionId).getQuestions().size());
+                assertEquals(2, participation.getAllBySessionId(sessionId).size());
             }
         }
     }
@@ -355,7 +647,7 @@ class QuizWebSocketControllerTest {
                 host.await("PARTICIPANTS_UPDATED");
                 host.await("PARTICIPANTS_UPDATED");
                 leaving.send("START");
-                assertEquals("Only the host can start the quiz", leaving.await("ERROR").path("message").asText());
+                assertEquals("Kun værten kan starte quizzen.", leaving.await("ERROR").path("message").asText());
                 host.send("START");
                 assertEquals(5, host.nextMessage("COUNTDOWN").path("seconds").asInt());
                 host.send("START");
@@ -403,8 +695,9 @@ class QuizWebSocketControllerTest {
 
     @Test
     void guestLeavingDuringCountdownAbortsTheQuizWhenOnlyTheHostRemains() throws Exception {
+        var hostUser = new UserDAO(emf).createUser("countdown@example.test", "Vært", "test-password");
         try (HttpClient http = HttpClient.newHttpClient()) {
-            JsonNode room = createRoom(http);
+            JsonNode room = post(http, "/quizzes/rooms", settings(), 201, accountToken(hostUser));
             int sessionId = room.get("sessionId").asInt();
             String roomCode = room.get("roomCode").asText();
             try (QuizSocket host = new QuizSocket(http, sessionId);
@@ -414,14 +707,312 @@ class QuizWebSocketControllerTest {
                 host.await("PARTICIPANTS_UPDATED");
                 host.send("START");
                 host.awaitCountdown(5);
+                host.send("PRESENTED:1");
+                assertEquals("Ugyldig runde.", host.nextMessage("ERROR").path("message").asText());
 
                 guest.closeGracefully();
                 host.nextMessage("NOT_ENOUGH_PLAYERS");
                 assertTrue(new QuizSessionDAO(emf).getById(sessionId).isFinished());
                 assertNull(host.messages.poll(5_100, TimeUnit.MILLISECONDS), "The cancelled countdown sent another event");
+                assertTrue(viewCounts(hostUser).isEmpty());
                 post(http, "/quizzes/rooms/join", Map.of("roomCode", roomCode, "username", "Ny spiller"), 400);
             }
         }
+    }
+
+    @Test
+    void explicitAndImplicitPresentationsCountForPlayersThroughFeedbackAndLeaving() throws Exception {
+        var users = new UserDAO(emf);
+        var hostUser = users.createUser("presentation-host@example.test", "Vært", "test-password");
+        var playerUser = users.createGoogleUser("presentation-player@example.test", "Forlader", "presentation-player");
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            JsonNode room = post(http, "/quizzes/rooms", settings(), 201, accountToken(hostUser));
+            int sessionId = room.path("sessionId").asInt();
+            String playerToken = ticket(post(http, "/quizzes/rooms/join", joinSettings(room), 200, accountToken(playerUser)));
+            String guestToken = join(http, room.path("roomCode").asText(), "Gæst");
+            try (QuizSocket host = new QuizSocket(http, sessionId);
+                 QuizSocket player = new QuizSocket(http, sessionId);
+                 QuizSocket guest = new QuizSocket(http, sessionId)) {
+                host.authenticate(ticket(room));
+                player.authenticate(playerToken);
+                guest.authenticate(guestToken);
+                host.send("START");
+                JsonNode first = host.await("QUESTION").path("question");
+                player.await("QUESTION");
+                guest.await("QUESTION");
+                long firstId = first.path("id").asLong();
+                assertTrue(viewCounts(hostUser).isEmpty());
+                assertTrue(viewCounts(playerUser).isEmpty());
+                player.send("PRESENTED:2");
+                assertEquals("Ugyldig runde.", player.nextMessage("ERROR").path("message").asText());
+                player.send("PRESENTED:1");
+                player.send("PRESENTED:1");
+                guest.send("PRESENTED:1");
+                awaitViewCount(playerUser, firstId);
+
+                host.send("ANSWER:" + answerId(first, "Rigtigt"));
+                host.await("ANSWER_RECEIVED");
+                guest.send("ANSWER:" + answerId(first, "Forkert"));
+                guest.await("ANSWER_RECEIVED");
+                awaitViewCount(hostUser, firstId);
+                player.closeGracefully();
+                host.await("FEEDBACK");
+                guest.await("FEEDBACK");
+                host.send("PRESENTED:1");
+                host.send("NEXT");
+                long secondId = host.await("QUESTION").path("question").path("id").asLong();
+                host.send("PRESENTED:2");
+                awaitViewCount(hostUser, secondId);
+
+                assertEquals(Map.of(firstId, 1L), viewCounts(playerUser));
+                assertEquals(Map.of(firstId, 1L, secondId, 1L), viewCounts(hostUser));
+                var participants = new ContestantQuizSessionDAO(emf).getAllBySessionId(sessionId);
+                assertEquals(2, participants.size());
+                long receipts = emf.unwrap(SessionFactory.class).fromSession(em -> em.createNativeQuery("""
+                        SELECT count(*) FROM quiz_question_receipt WHERE quiz_session_id = :sessionId
+                        """, Long.class).setParameter("sessionId", sessionId).getSingleResult());
+                assertEquals(2, receipts);
+            }
+        }
+    }
+
+    @Test
+    void deletingAnActivePlayerDropsQueuedReceiptsAndRejectsAnUnusedTicket() throws Exception {
+        var users = new UserDAO(emf);
+        var hostUser = users.createUser("active-host@example.test", "Vært", "test-password");
+        var playerUser = users.createGoogleUser("active-player@example.test", "Registreret", "active-player");
+        String playerAccess = accountToken(playerUser);
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            JsonNode room = post(http, "/quizzes/rooms", settings(), 201, accountToken(hostUser));
+            int sessionId = room.path("sessionId").asInt();
+            String playerToken = ticket(post(http, "/quizzes/rooms/join", joinSettings(room), 200, playerAccess));
+            try (QuizSocket host = new QuizSocket(http, sessionId);
+                 QuizSocket player = new QuizSocket(http, sessionId)) {
+                host.authenticate(ticket(room));
+                player.authenticate(playerToken);
+                host.send("START");
+                var first = host.await("QUESTION").path("question");
+                player.await("QUESTION");
+                long firstId = first.path("id").asLong();
+                player.send("PRESENTED:1");
+                awaitViewCount(playerUser, firstId);
+                host.send("PRESENTED:1");
+                awaitViewCount(hostUser, firstId);
+                String firstAnswer = "ANSWER:" + answerId(first, "Rigtigt");
+                host.send(firstAnswer);
+                player.send(firstAnswer);
+                host.await("FEEDBACK");
+                player.await("FEEDBACK");
+                host.send("NEXT");
+                var second = host.await("QUESTION").path("question");
+                player.await("QUESTION");
+                long secondId = second.path("id").asLong();
+                JsonNode waitingRoom = createRoom(http);
+                String unused = ticket(post(http, "/quizzes/rooms/join", joinSettings(waitingRoom), 200, playerAccess));
+                var database = emf.unwrap(SessionFactory.class);
+                database.inTransaction(em -> em.persist(new UserQuestionHistory(em.find(User.class, hostUser.getId()),
+                        em.getReference(Question.class, secondId), Instant.now(), 1)));
+
+                try (var em = emf.createEntityManager()) {
+                    em.getTransaction().begin();
+                    // Stall the writer on the host's history row while the other player's job queues behind it.
+                    em.createNativeQuery("""
+                            SELECT view_count FROM user_question_history
+                            WHERE user_id = :user AND question_id = :question FOR UPDATE
+                            """, Long.class).setParameter("user", hostUser.getId())
+                            .setParameter("question", secondId).getSingleResult();
+                    host.send("PRESENTED:2");
+                    awaitBlockedHistoryInsert();
+                    player.send("PRESENTED:2");
+                    player.send("CLOCK");
+                    player.await("CLOCK");
+                    assertEquals(204, http.send(deleteAccountRequest(playerAccess), HttpResponse.BodyHandlers.discarding()).statusCode());
+                    try (QuizSocket waiting = new QuizSocket(http, waitingRoom.path("sessionId").asInt())) {
+                        waiting.send("AUTH:" + unused);
+                        waiting.assertRoomAccessDenied();
+                    }
+                    assertNull(new ContestantQuizSessionDAO(emf).getByToken(unused));
+                    em.getTransaction().commit();
+                }
+
+                String secondAnswer = "ANSWER:" + answerId(second, "Rigtigt");
+                player.send(secondAnswer);
+                host.send(secondAnswer);
+                assertTrue(player.await("FEEDBACK").path("correct").asBoolean());
+                host.await("FEEDBACK");
+                host.send("NEXT");
+                var third = host.await("QUESTION").path("question");
+                player.await("QUESTION");
+                player.send("PRESENTED:3");
+                player.send("CLOCK");
+                player.await("CLOCK");
+                host.send("PRESENTED:3");
+                awaitViewCount(hostUser, third.path("id").asLong());
+                assertEquals(2L, viewCounts(hostUser).get(secondId));
+                assertTrue(viewCounts(playerUser).isEmpty());
+                assertEquals(0L, database.fromSession(em -> em.createNativeQuery("""
+                        SELECT count(*) FROM quiz_question_receipt WHERE user_id = :user
+                        """, Long.class).setParameter("user", playerUser.getId()).getSingleResult()));
+                var playerParticipation = new ContestantQuizSessionDAO(emf).getByToken(playerToken);
+                assertNull(playerParticipation.getUser());
+                assertEquals("Anonym 1", playerParticipation.getContestant().getUsername());
+                assertEquals(4, playerParticipation.getScore());
+            }
+        }
+    }
+
+    @Test
+    void blockedAndFailedHistoryDoesNotBlockAnswersOrTheNextQuestion() throws Exception {
+        var hostUser = new UserDAO(emf).createGoogleUser("failed-history@example.test", "Vært", "failed-history");
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            JsonNode room = post(http, "/quizzes/rooms", settings(), 201, accountToken(hostUser));
+            int sessionId = room.path("sessionId").asInt();
+            try (QuizSocket host = new QuizSocket(http, sessionId);
+                 QuizSocket guest = new QuizSocket(http, sessionId)) {
+                host.authenticate(ticket(room));
+                guest.authenticate(join(http, room.path("roomCode").asText(), "Gæst"));
+                host.send("START");
+                JsonNode first = host.await("QUESTION").path("question");
+                guest.await("QUESTION");
+                long firstId = first.path("id").asLong();
+                long secondId;
+                try (var em = emf.createEntityManager()) {
+                    em.getTransaction().begin();
+                    em.createNativeQuery("LOCK TABLE user_question_history IN ACCESS EXCLUSIVE MODE").executeUpdate();
+                    em.createNativeQuery("""
+                            ALTER TABLE user_question_history ADD CONSTRAINT test_fail_first_history
+                            CHECK (question_id <> %d)
+                            """.formatted(firstId)).executeUpdate();
+                    host.send("PRESENTED:1");
+                    awaitBlockedHistoryInsert();
+
+                    host.send("ANSWER:" + answerId(first, "Rigtigt"));
+                    host.await("ANSWER_RECEIVED");
+                    guest.send("ANSWER:" + answerId(first, "Rigtigt"));
+                    guest.await("ANSWER_RECEIVED");
+                    assertTrue(host.await("FEEDBACK").path("correct").asBoolean());
+                    host.send("NEXT");
+                    secondId = host.await("QUESTION").path("question").path("id").asLong();
+                    em.getTransaction().commit();
+                }
+                host.send("PRESENTED:2");
+                awaitViewCount(hostUser, secondId);
+                assertEquals(Map.of(secondId, 1L), viewCounts(hostUser));
+                var hostParticipation = new ContestantQuizSessionDAO(emf).getByToken(ticket(room));
+                assertEquals(2, hostParticipation.getScore());
+
+                emf.unwrap(SessionFactory.class).inTransaction(em -> em.createNativeMutationQuery("""
+                        ALTER TABLE user_question_history DROP CONSTRAINT test_fail_first_history
+                        """).executeUpdate());
+                host.send("PRESENTED:1");
+                awaitViewCount(hostUser, firstId);
+                assertEquals(Map.of(firstId, 1L, secondId, 1L), viewCounts(hostUser));
+            }
+        }
+    }
+
+    @Test
+    void recordsPendingPresentationsAfterPlayersLeaveNormally() throws Exception {
+        var users = new UserDAO(emf);
+        var hostUser = users.createGoogleUser("history-stays@example.test", "Vært", "history-stays");
+        var writingUser = users.createGoogleUser("history-writing@example.test", "I gang", "history-writing");
+        var queuedUser = users.createGoogleUser("history-queued@example.test", "I kø", "history-queued");
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            JsonNode room = post(http, "/quizzes/rooms", settings(), 201, accountToken(hostUser));
+            int sessionId = room.path("sessionId").asInt();
+            String writingToken = ticket(post(http, "/quizzes/rooms/join", joinSettings(room), 200, accountToken(writingUser)));
+            String queuedToken = ticket(post(http, "/quizzes/rooms/join", joinSettings(room), 200, accountToken(queuedUser)));
+            String guestToken = join(http, room.path("roomCode").asText(), "Gæst");
+            try (QuizSocket host = new QuizSocket(http, sessionId);
+                 QuizSocket writing = new QuizSocket(http, sessionId);
+                 QuizSocket queued = new QuizSocket(http, sessionId);
+                 QuizSocket guest = new QuizSocket(http, sessionId)) {
+                host.authenticate(ticket(room));
+                writing.authenticate(writingToken);
+                queued.authenticate(queuedToken);
+                guest.authenticate(guestToken);
+                host.send("START");
+                JsonNode first = host.await("QUESTION").path("question");
+                writing.await("QUESTION");
+                queued.await("QUESTION");
+                guest.await("QUESTION");
+                long firstId = first.path("id").asLong();
+                long correct = answerId(first, "Rigtigt");
+
+                try (var em = emf.createEntityManager()) {
+                    em.getTransaction().begin();
+                    // Delay the write without rejecting it or dropping any WebSocket frames.
+                    em.createNativeQuery("LOCK TABLE user_question_history IN SHARE MODE").executeUpdate();
+                    writing.send("PRESENTED:1");
+                    awaitBlockedHistoryInsert();
+
+                    queued.send("PRESENTED:1");
+                    queued.send("ANSWER:" + correct);
+                    queued.await("ANSWER_RECEIVED");
+                    writing.closeGracefully();
+                    queued.closeGracefully();
+                    host.await("PARTICIPANTS_UPDATED", lobby -> lobby.path("participants").size() == 2);
+                    var participants = new ContestantQuizSessionDAO(emf);
+                    assertNull(participants.getByToken(writingToken));
+                    assertNull(participants.getByToken(queuedToken));
+
+                    host.send("ANSWER:" + correct);
+                    host.await("ANSWER_RECEIVED");
+                    guest.send("ANSWER:" + correct);
+                    guest.await("ANSWER_RECEIVED");
+                    assertTrue(host.await("FEEDBACK").path("correct").asBoolean());
+                    assertEquals(2, participants.getByToken(ticket(room)).getScore());
+                    em.getTransaction().commit();
+                }
+
+                // The host's successful write confirms that all earlier jobs have run.
+                awaitViewCount(hostUser, firstId);
+                assertEquals(Map.of(firstId, 1L), viewCounts(hostUser));
+                assertEquals(Map.of(firstId, 1L), viewCounts(writingUser));
+                assertEquals(Map.of(firstId, 1L), viewCounts(queuedUser));
+            }
+        }
+    }
+
+    private long answerId(JsonNode question, String text) {
+        for (JsonNode answer : question.path("answers")) {
+            if (answer.path("text").asText().equals(text)) return answer.path("id").asLong();
+        }
+        return fail("Missing answer choice: " + text);
+    }
+
+    private Map<Long, Long> viewCounts(User user) {
+        return emf.unwrap(SessionFactory.class).fromSession(em -> {
+            var history = em.createQuery("FROM UserQuestionHistory h WHERE h.id.userId = :id", UserQuestionHistory.class)
+                    .setParameter("id", user.getId()).getResultList();
+            var counts = new HashMap<Long, Long>();
+            for (var entry : history) counts.put(entry.getQuestion().getId(), entry.getViewCount());
+            return counts;
+        });
+    }
+
+    private void awaitViewCount(User user, long questionId) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        do {
+            if (viewCounts(user).containsKey(questionId)) return;
+            Thread.sleep(10);
+        } while (System.nanoTime() < deadline);
+        fail("No view for question " + questionId);
+    }
+
+    private void awaitBlockedHistoryInsert() throws InterruptedException {
+        var database = emf.unwrap(SessionFactory.class);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        do {
+            long waiting = database.fromSession(em -> em.createNativeQuery("""
+                    SELECT count(*) FROM pg_stat_activity
+                    WHERE datname = current_database() AND wait_event_type = 'Lock'
+                      AND query ILIKE '%INSERT INTO user_question_history%'
+                    """, Long.class).getSingleResult());
+            if (waiting > 0) return;
+            Thread.sleep(10);
+        } while (System.nanoTime() < deadline);
+        fail("The history insert did not wait for the test lock");
     }
 
     @Test
@@ -611,30 +1202,42 @@ class QuizWebSocketControllerTest {
     @Test
     void completedRoomIsRemovedAfterTheLastSocketClosesAndKeepsItsScores() throws Exception {
         Map<?, ?> registry = roomRegistry(cleanupController);
+        var users = new UserDAO(emf);
+        var hostUser = users.createUser("completed-host@example.test", "Vært", "test-password");
+        var playerUser = users.createGoogleUser("completed-player@example.test", "Spiller", "completed-player");
+        String hostAccess = accountToken(hostUser);
+        String playerAccess = accountToken(playerUser);
         try (HttpClient http = HttpClient.newHttpClient()) {
-            JsonNode room = createRoom(http);
+            JsonNode room = post(http, "/quizzes/rooms", settings(), 201, hostAccess);
             int sessionId = room.get("sessionId").asInt();
+            String code = room.path("roomCode").asText();
             try (QuizSocket host = roomCleanupSocket(http, sessionId);
+                 QuizSocket player = roomCleanupSocket(http, sessionId);
                  QuizSocket guest = roomCleanupSocket(http, sessionId)) {
                 host.authenticate(room.get("participantToken").asText());
-                guest.authenticate(cleanupController.prepareRoomJoin(room.get("roomCode").asText(), "Gæst").participantToken());
+                player.authenticate(cleanupController.prepareRoomJoin(code, "Spiller", playerUser.getId()).participantToken());
+                guest.authenticate(cleanupController.prepareRoomJoin(code, "aNoNyM 1").participantToken());
                 assertTrue(registry.containsKey(sessionId));
                 host.send("START");
                 host.awaitCountdown(1);
                 for (int number = 1; number <= 5; number++) {
                     JsonNode question = host.await("QUESTION");
+                    player.await("QUESTION");
                     guest.await("QUESTION");
                     for (JsonNode option : question.path("question").get("answers")) {
                         if ("Rigtigt".equals(option.get("text").asText())) {
                             host.send("ANSWER:" + option.get("id").asLong());
+                            player.send("ANSWER:" + option.get("id").asLong());
                             guest.send("ANSWER:" + option.get("id").asLong());
                         }
                     }
                     host.await("FEEDBACK");
+                    player.await("FEEDBACK");
                     guest.await("FEEDBACK");
                     host.send("NEXT");
                 }
                 assertEquals(host.await("QUIZ_FINISHED"), guest.await("QUIZ_FINISHED"));
+                player.await("QUIZ_FINISHED");
                 host.close();
                 guest.send("CLOCK");
                 guest.await("CLOCK");
@@ -642,8 +1245,15 @@ class QuizWebSocketControllerTest {
             }
             assertRoomRemoved(registry, sessionId);
             assertTrue(new QuizSessionDAO(emf).getById(sessionId).isFinished());
-            assertEquals(List.of(10, 10), new ContestantQuizSessionDAO(emf).getAllBySessionId(sessionId)
-                    .stream().map(participant -> participant.getScore()).toList());
+            var deleteHost = http.sendAsync(deleteAccountRequest(hostAccess), HttpResponse.BodyHandlers.discarding());
+            var deletePlayer = http.sendAsync(deleteAccountRequest(playerAccess), HttpResponse.BodyHandlers.discarding());
+            assertEquals(204, deleteHost.get(10, TimeUnit.SECONDS).statusCode());
+            assertEquals(204, deletePlayer.get(10, TimeUnit.SECONDS).statusCode());
+            var participants = new ContestantQuizSessionDAO(emf).getAllBySessionId(sessionId);
+            assertEquals(Set.of("aNoNyM 1", "Anonym 2", "Anonym 3"), Set.copyOf(participants.stream()
+                    .map(p -> p.getContestant().getUsername()).toList()));
+            assertEquals(List.of(10, 10, 10), participants.stream().map(ContestantQuizSession::getScore).toList());
+            assertTrue(participants.stream().allMatch(p -> p.getUser() == null));
         }
     }
 
@@ -719,13 +1329,48 @@ class QuizWebSocketControllerTest {
     }
 
     private JsonNode post(HttpClient client, String path, Map<String, ?> body, int expectedStatus) throws Exception {
-        HttpRequest request = HttpRequest.newBuilder(api(path))
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)))
-                .build();
-        HttpResponse<String> reply = client.send(request, HttpResponse.BodyHandlers.ofString());
+        return post(client, path, body, expectedStatus, null);
+    }
+
+    private JsonNode post(HttpClient client, String path, Map<String, ?> body, int expectedStatus, String accessToken) throws Exception {
+        HttpResponse<String> reply = client.send(postRequest(path, body, accessToken), HttpResponse.BodyHandlers.ofString());
         assertEquals(expectedStatus, reply.statusCode());
         return json.readTree(reply.body());
+    }
+
+    private HttpRequest postRequest(String path, Map<String, ?> body, String accessToken) throws IOException {
+        var request = HttpRequest.newBuilder(api(path)).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)));
+        if (accessToken != null) request.header("Authorization", "Bearer " + accessToken);
+        return request.build();
+    }
+
+    private HttpRequest deleteAccountRequest(String accessToken) {
+        return HttpRequest.newBuilder(api("/auth/me"))
+                .header("X-BornQuiz-Auth", "1")
+                .header("Authorization", "Bearer " + accessToken)
+                .DELETE().build();
+    }
+
+    private String accountToken(User user) {
+        return new AuthSessions(emf, new TokenService("test-secret"), Clock.systemUTC()).start(user).accessToken();
+    }
+
+    private Long participantUserId(String token) {
+        var user = new ContestantQuizSessionDAO(emf).getByToken(token).getUser();
+        return user == null ? null : user.getId();
+    }
+
+    private static String ticket(JsonNode response) {
+        return response.path("participantToken").asText();
+    }
+
+    private static Map<String, Object> settings() {
+        return Map.of("username", "Klientnavn", "numberOfQuestions", 5, "difficulties", List.of("EASY"));
+    }
+
+    private static Map<String, String> joinSettings(JsonNode room) {
+        return Map.of("roomCode", room.path("roomCode").asText(), "username", "Klientnavn");
     }
 
     private JsonNode get(HttpClient client, String path, String participantToken) throws Exception {
@@ -794,6 +1439,7 @@ class QuizWebSocketControllerTest {
     private class QuizSocket implements WebSocket.Listener, AutoCloseable {
         private final LinkedBlockingQueue<JsonNode> messages = new LinkedBlockingQueue<>();
         private final CompletableFuture<Integer> closeCode = new CompletableFuture<>();
+        private final CompletableFuture<String> closeReason = new CompletableFuture<>();
         private final CompletableFuture<Boolean> admission = new CompletableFuture<>();
         private final StringBuilder pendingText = new StringBuilder();
         private final WebSocket socket;
@@ -830,8 +1476,14 @@ class QuizWebSocketControllerTest {
             assertTrue(messages.isEmpty(), "A denied socket received room events");
         }
 
+        String rejectionReason() throws Exception {
+            assertRoomAccessDenied();
+            return closeReason.get(5, TimeUnit.SECONDS);
+        }
+
         @Override
         public CompletionStage<?> onClose(WebSocket connection, int statusCode, String reason) {
+            closeReason.complete(reason);
             closeCode.complete(statusCode);
             admission.complete(false);
             return null;

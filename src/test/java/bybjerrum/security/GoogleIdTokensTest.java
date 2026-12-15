@@ -72,8 +72,22 @@ class GoogleIdTokensTest {
     }
 
     @Test
-    void rejectsExpiredTokensAndDifferentAudiencesAndIssuers() {
+    void acceptsIssuanceUpToThirtySecondsInTheFuture() {
+        assertEquals("google-subject", tokens.verify(credential().withIssuedAt(NOW.plusSeconds(29))
+                .sign(signingKey)).subject());
+        assertEquals("google-subject", tokens.verify(credential().withIssuedAt(NOW.plusSeconds(30))
+                .sign(signingKey)).subject());
+        assertRejected(credential().withIssuedAt(NOW.plusSeconds(31)));
+    }
+
+    @Test
+    void rejectsExpiredTokensEvenWithinClockSkew() {
         assertRejected(credential().withIssuedAt(NOW.minusSeconds(30)).withExpiresAt(NOW));
+        assertRejected(credential().withIssuedAt(NOW.minusSeconds(30)).withExpiresAt(NOW.minusSeconds(1)));
+    }
+
+    @Test
+    void rejectsDifferentAudiencesAndIssuers() {
         assertRejected(credential().withAudience("another-client"));
         assertRejected(credential().withIssuer("https://other.example.test"));
     }

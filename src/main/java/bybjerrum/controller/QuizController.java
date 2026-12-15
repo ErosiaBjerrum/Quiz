@@ -57,7 +57,8 @@ public class QuizController {
         JoinRequest request = readSetupRequest(ctx, JoinRequest.class);
         var user = ctx.header("Authorization") == null ? null : sessions.requireUser(ctx);
         String name = user == null ? request.username() : user.getDisplayName();
-        QuizWebSocketController.RoomJoin join = webSocketController.prepareRoomJoin(request.roomCode(), name, user != null);
+        QuizWebSocketController.RoomJoin join = webSocketController.prepareRoomJoin(request.roomCode(), name,
+                user == null ? null : user.getId());
         ctx.header("Cache-Control", "no-store").status(200).json(join);
     }
 
@@ -90,6 +91,13 @@ public class QuizController {
         ctx.header("Cache-Control", "no-store").status(200).json(response);
     }
 
+    public void acknowledgePresentation(Context ctx) {
+        int sessionId = Integer.parseInt(ctx.pathParam("sessionId"));
+        int round = Integer.parseInt(ctx.pathParam("round"));
+        quizService.acknowledgeSingleplayerPresentation(sessionId, ctx.header(PARTICIPANT_TOKEN_HEADER), round);
+        ctx.status(202);
+    }
+
     public void getQuizStatus(Context ctx) {
 
         int sessionId = Integer.parseInt(ctx.pathParam("sessionId"));
@@ -111,8 +119,9 @@ public class QuizController {
 
     private ContestantQuizSession createSession(Context ctx, boolean multiplayer) {
         StartQuizRequestDTO request = readSetupRequest(ctx, StartQuizRequestDTO.class);
-        String username = ctx.header("Authorization") == null
-                ? request.getUsername() : sessions.requireUser(ctx).getDisplayName();
+        var user = ctx.header("Authorization") == null ? null : sessions.requireUser(ctx);
+        String username = user == null ? request.getUsername() : user.getDisplayName();
+        Long userId = user == null ? null : user.getId();
         int count = request.getNumberOfQuestions();
         if (request.getDifficulties() == null && request.getCategoryIds() == null) {
             throw new BadRequestResponse("At least one filter list is required");
@@ -125,8 +134,8 @@ public class QuizController {
         }
 
         return multiplayer
-                ? quizService.createMultiplayerRoomWithFilters(username, count, difficulties, categories, request.getScoringMode())
-                : quizService.startQuizWithFilters(username, count, difficulties, categories);
+                ? quizService.createMultiplayerRoomWithFilters(username, count, difficulties, categories, request.getScoringMode(), userId)
+                : quizService.startQuizWithFilters(username, count, difficulties, categories, userId);
     }
 
     private <T> T readSetupRequest(Context ctx, Class<T> type) {

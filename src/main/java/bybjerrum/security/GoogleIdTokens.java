@@ -13,6 +13,7 @@ import java.time.Clock;
 import java.util.List;
 
 public class GoogleIdTokens implements GoogleLogin.Verifier {
+    private static final long GOOGLE_CLOCK_SKEW_SECONDS = 30;
     private final GoogleIdTokenVerifier verifier;
     private final Clock clock;
 
@@ -26,7 +27,7 @@ public class GoogleIdTokens implements GoogleLogin.Verifier {
         verifier = new GoogleIdTokenVerifier.Builder(transport, GsonFactory.getDefaultInstance())
                 .setAudience(List.of(clientId))
                 .setClock(clock::millis)
-                .setAcceptableTimeSkewSeconds(0)
+                .setAcceptableTimeSkewSeconds(GOOGLE_CLOCK_SKEW_SECONDS)
                 .build();
     }
 
@@ -41,6 +42,7 @@ public class GoogleIdTokens implements GoogleLogin.Verifier {
 
         var payload = token.getPayload();
         Long expiry = payload.getExpirationTimeSeconds();
+        // Keep expiration strict even though the library applies the clock skew to both timestamps.
         if (expiry == null || expiry <= clock.instant().getEpochSecond() || payload.getIssuedAtTimeSeconds() == null) {
             throw GoogleLogin.invalidLogin();
         }

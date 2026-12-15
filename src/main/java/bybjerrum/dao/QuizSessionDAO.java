@@ -5,14 +5,18 @@ import bybjerrum.entity.ContestantQuizSession;
 import bybjerrum.entity.Question;
 import bybjerrum.entity.QuizPhase;
 import bybjerrum.entity.QuizSession;
+import bybjerrum.entity.User;
 import io.javalin.http.HttpResponseException;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
 import lombok.RequiredArgsConstructor;
+import org.hibernate.SessionFactory;
 
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 
 @RequiredArgsConstructor
@@ -58,6 +62,18 @@ public class QuizSessionDAO {
         }
     }
 
+    public Long getQuestionIdForRound(int sessionId, int round) {
+        try (var em = emf.createEntityManager()) {
+            return em.createQuery("""
+                    SELECT item.id FROM QuizSession q JOIN q.questions item
+                    WHERE q.id = :id AND INDEX(item) = :position
+                    """, Long.class)
+                    .setParameter("id", sessionId)
+                    .setParameter("position", round - 1)
+                    .getResultStream().findFirst().orElse(null);
+        }
+    }
+
     public QuizSession update(QuizSession quizSession) {
         try (EntityManager em = emf.createEntityManager()) {
             em.getTransaction().begin();
@@ -67,11 +83,24 @@ public class QuizSessionDAO {
         }
     }
 
-    public ContestantQuizSession createMultiplayerRoom(QuizSession session, Contestant host) {
+    public ContestantQuizSession createSingleplayer(QuizSession session, Contestant contestant, Long userId) {
+        return emf.unwrap(SessionFactory.class).fromTransaction(em -> {
+            User user = ContestantQuizSessionDAO.lockAccountForParticipation(em, userId);
+            em.persist(contestant);
+            em.persist(session);
+            var participation = new ContestantQuizSession(contestant, session);
+            participation.setUser(user);
+            em.persist(participation);
+            return participation;
+        });
+    }
+
+    public ContestantQuizSession createMultiplayerRoom(QuizSession session, Contestant host, Long userId) {
         try (EntityManager em = emf.createEntityManager()) {
             var transaction = em.getTransaction();
             transaction.begin();
             try {
+                User user = ContestantQuizSessionDAO.lockAccountForParticipation(em, userId);
                 // Serialize allocations across application instances using this database.
                 em.createNativeQuery("SELECT 1 FROM pg_advisory_xact_lock(:lock)", Integer.class)
                         .setParameter("lock", ROOM_CODE_LOCK).getSingleResult();
@@ -84,6 +113,7 @@ public class QuizSessionDAO {
                 session.setRoomCode(code);
                 em.persist(session);
                 var participation = new ContestantQuizSession(host, session);
+                participation.setUser(user);
                 em.persist(participation);
                 transaction.commit();
                 return participation;
@@ -92,6 +122,34 @@ public class QuizSessionDAO {
                 throw e;
             }
         }
+    }
+
+    @FunctionalInterface
+    public interface RoomQuestionSelection {
+        List<Question> select(EntityManager em, QuizSession room, List<ContestantQuizSession> connectedPlayers);
+    }
+
+    static QuizSession lockRoom(EntityManager em, int sessionId) {
+        // Lock the row before reading the phase, including when another transaction just started the room.
+        var ids = em.createNativeQuery("SELECT id FROM quizsession WHERE id = :id FOR UPDATE", Integer.class)
+                .setParameter("id", sessionId).getResultList();
+        return ids.isEmpty() ? null : em.find(QuizSession.class, sessionId);
+    }
+
+    public QuizSession startMultiplayerRoom(int sessionId, Set<String> connectedTokens, RoomQuestionSelection selection) {
+        return emf.unwrap(SessionFactory.class).fromTransaction(em -> {
+            QuizSession room = lockRoom(em, sessionId);
+            var players = ContestantQuizSessionDAO.getAllBySessionId(em, sessionId);
+            var connected = players.stream().filter(player -> connectedTokens.contains(player.getParticipantToken())).toList();
+            List<Question> questions = selection.select(em, room, connected);
+            for (var player : players) {
+                if (!connectedTokens.contains(player.getParticipantToken())) em.remove(player);
+            }
+            room.setQuestions(questions);
+            room.setPhase(QuizPhase.QUESTION);
+            questions.getFirst().getAnswers().size();
+            return room;
+        });
     }
 
     private String availableRoomCode(EntityManager em) {

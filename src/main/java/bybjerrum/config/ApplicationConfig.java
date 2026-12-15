@@ -4,12 +4,14 @@ import bybjerrum.controller.QuestionController;
 import bybjerrum.controller.QuizWebSocketController;
 import bybjerrum.dao.CategoryDAO;
 import bybjerrum.dao.QuestionDAO;
+import bybjerrum.dao.QuestionHistoryDAO;
 import bybjerrum.provider.QuestionProvider;
 import bybjerrum.provider.TdbQuestionProvider;
 import bybjerrum.routes.QuestionRoutes;
 import bybjerrum.service.QuestionImportService;
+import bybjerrum.service.QuestionPresentationService;
+import bybjerrum.service.PersonalizedQuestionSelection;
 import bybjerrum.controller.QuizController;
-import bybjerrum.dao.ContestantDAO;
 import bybjerrum.dao.ContestantQuizSessionDAO;
 import bybjerrum.dao.QuizSessionDAO;
 import bybjerrum.routes.QuizRoutes;
@@ -76,16 +78,18 @@ public class ApplicationConfig {
         CategoryRoutes categoryRoutes =
                 new CategoryRoutes(categoryController);
 
-        ContestantDAO contestantDAO = new ContestantDAO(emf);
         QuizSessionDAO quizSessionDAO = new QuizSessionDAO(emf);
         ContestantQuizSessionDAO participationDAO =
                 new ContestantQuizSessionDAO(emf);
 
+        var questionHistory = new QuestionHistoryDAO(emf);
+        var presentations = new QuestionPresentationService(questionHistory, clock);
         QuizService quizService = new QuizService(
-                contestantDAO,
                 quizSessionDAO,
                 participationDAO,
-                questionDAO
+                questionDAO,
+                new PersonalizedQuestionSelection(questionHistory, clock),
+                presentations
         );
 
         QuizController quizController =
@@ -162,6 +166,7 @@ public class ApplicationConfig {
         quizController.setWebSocketController(webSocketController);
 
         app.ws("/ws/quiz/{sessionId}", webSocketController::register);
+        app.events(events -> events.serverStopping(presentations::stop));
 
         return app;
     }

@@ -8,6 +8,7 @@ import jakarta.persistence.EntityManagerFactory;
 import jakarta.persistence.TypedQuery;
 import lombok.RequiredArgsConstructor;
 
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -52,22 +53,31 @@ public class QuestionDAO {
 
     public List<Question> getQuestionsForFilters(List<Difficulty> difficulties, List<Category> categories) {
         try (EntityManager em = emf.createEntityManager()) {
-            String jpql = "SELECT q FROM Question q JOIN FETCH q.category WHERE q.difficulty IS NOT NULL";
-            if (!difficulties.isEmpty()) {
-                jpql += " AND q.difficulty IN :difficulties";
-            }
-            if (!categories.isEmpty()) {
-                jpql += " AND q.category IN :categories";
-            }
-            TypedQuery<Question> query = em.createQuery(jpql, Question.class);
-            if (!difficulties.isEmpty()) {
-                query.setParameter("difficulties", difficulties);
-            }
-            if (!categories.isEmpty()) {
-                query.setParameter("categories", categories);
-            }
-            return query.getResultList();
+            return getQuestionsForFilters(em, difficulties, categories);
         }
     }
 
+    public List<Question> getQuestionsForFilters(EntityManager em, Collection<Difficulty> difficulties,
+                                                  Collection<Category> categories) {
+        return filteredQuery(em, "SELECT q FROM Question q JOIN FETCH q.category", Question.class,
+                difficulties, categories).getResultList();
+    }
+
+    public long countQuestionsForFilters(List<Difficulty> difficulties, List<Category> categories) {
+        try (EntityManager em = emf.createEntityManager()) {
+            return filteredQuery(em, "SELECT count(q) FROM Question q JOIN q.category", Long.class,
+                    difficulties, categories).getSingleResult();
+        }
+    }
+
+    private <T> TypedQuery<T> filteredQuery(EntityManager em, String select, Class<T> resultType,
+                                            Collection<Difficulty> difficulties, Collection<Category> categories) {
+        String jpql = select + " WHERE q.difficulty IS NOT NULL";
+        if (!difficulties.isEmpty()) jpql += " AND q.difficulty IN :difficulties";
+        if (!categories.isEmpty()) jpql += " AND q.category IN :categories";
+        TypedQuery<T> query = em.createQuery(jpql, resultType);
+        if (!difficulties.isEmpty()) query.setParameter("difficulties", difficulties);
+        if (!categories.isEmpty()) query.setParameter("categories", categories);
+        return query;
+    }
 }

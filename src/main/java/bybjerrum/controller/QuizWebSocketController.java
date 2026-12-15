@@ -1,5 +1,7 @@
 package bybjerrum.controller;
 
+import bybjerrum.dao.QuestionHistoryDAO.Presentation;
+import bybjerrum.entity.ContestantQuizSession;
 import bybjerrum.entity.Question;
 import bybjerrum.entity.QuizPhase;
 import bybjerrum.entity.QuizSession;
@@ -10,7 +12,6 @@ import io.javalin.http.HttpResponseException;
 import io.javalin.http.BadRequestResponse;
 import io.javalin.websocket.WsConfig;
 import io.javalin.websocket.WsContext;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.jetty.websocket.common.WebSocketSession;
 import org.eclipse.jetty.websocket.core.internal.WebSocketCoreSession;
@@ -27,15 +28,18 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
 import static bybjerrum.service.QuizService.MULTIPLAYER_QUESTION_DURATION_MS;
+import static bybjerrum.entity.QuizQuestionReceipt.MAX_ROUNDS;
 
-@RequiredArgsConstructor
 @Slf4j
 public class QuizWebSocketController {
 
     private static final String ROOM_CONNECTION = "quizRoomConnection";
+    private static final String DELIVERED_QUESTION_IDS = "deliveredQuestionIds";
+    private static final String PARTICIPANT_USER_ID = "participantUserId";
     private static final String CONNECTION_CHECK = "quizConnectionCheck";
     private static final int START_COUNTDOWN_SECONDS = 5;
     private static final int JOIN_TIMEOUT_SECONDS = 30;
@@ -44,6 +48,7 @@ public class QuizWebSocketController {
     private final Map<Integer, Set<WsContext>> rooms = new ConcurrentHashMap<>();
     private final Map<String, PendingJoin> pendingJoins = new ConcurrentHashMap<>();
     private final QuizService quizService;
+    private final LongSupplier ticketClock;
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final ScheduledExecutorService timer =
             Executors.newSingleThreadScheduledExecutor();
@@ -52,7 +57,7 @@ public class QuizWebSocketController {
     private final Set<Integer> leaderboardRooms = ConcurrentHashMap.newKeySet();
 
     private record RoomConnection(int sessionId, String participantToken) {}
-    private record PendingJoin(int sessionId, String username, boolean registered) {}
+    private record PendingJoin(int sessionId, String username, Long userId, long issuedAtNanos) {}
     public record RoomJoin(int sessionId, String roomCode, String participantToken) {}
     private record QuestionTimer(long startedAtNanos, ScheduledFuture<?> task) {}
     private record Progress(int current, int total) {}
@@ -63,14 +68,23 @@ public class QuizWebSocketController {
         private ScheduledFuture<?> timer;
     }
 
-    public RoomJoin prepareRoomJoin(String roomCode, String username) {
-        return prepareRoomJoin(roomCode, username, false);
+    public QuizWebSocketController(QuizService quizService) {
+        this(quizService, System::nanoTime);
     }
 
-    public RoomJoin prepareRoomJoin(String roomCode, String username, boolean registered) {
-        QuizSession session = quizService.requireJoinableRoom(roomCode, username, registered);
+    QuizWebSocketController(QuizService quizService, LongSupplier ticketClock) {
+        this.quizService = quizService;
+        this.ticketClock = ticketClock;
+    }
+
+    public RoomJoin prepareRoomJoin(String roomCode, String username) {
+        return prepareRoomJoin(roomCode, username, null);
+    }
+
+    public RoomJoin prepareRoomJoin(String roomCode, String username, Long userId) {
+        QuizSession session = quizService.requireJoinableRoom(roomCode, username, userId);
         String participantToken = UUID.randomUUID().toString();
-        pendingJoins.put(participantToken, new PendingJoin(session.getId(), username, registered));
+        pendingJoins.put(participantToken, new PendingJoin(session.getId(), username, userId, ticketClock.getAsLong()));
         timer.schedule(() -> pendingJoins.remove(participantToken), JOIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         return new RoomJoin(session.getId(), session.getRoomCode(), participantToken);
     }
@@ -169,22 +183,35 @@ public class QuizWebSocketController {
 
     private void registerConnection(WsContext ctx, int sessionId, String participantToken, PendingJoin pending,
                                     Set<WsContext> connections) {
-        ctx.attribute(ROOM_CONNECTION, new RoomConnection(sessionId, participantToken));
+        var member = new RoomConnection(sessionId, participantToken);
+        ctx.attribute(ROOM_CONNECTION, member);
         if (!ctx.session.isOpen()) return;
         // Check again under the room lock in case the participant left while waiting.
         try {
+            ContestantQuizSession player;
             if (pending != null) {
-                if (!pendingJoins.remove(participantToken, pending)) {
+                if (!pendingJoins.remove(participantToken, pending)
+                        || ticketClock.getAsLong() - pending.issuedAtNanos() >= TimeUnit.SECONDS.toNanos(JOIN_TIMEOUT_SECONDS)) {
                     ctx.closeSession(1008, "Room access denied");
                     return;
                 }
-                quizService.joinMultiplayerRoom(sessionId, pending.username(), participantToken, pending.registered());
-            } else if (quizService.requireRoomParticipant(sessionId, participantToken).getQuizSession().isFinished()) {
-                ctx.closeSession(1008, "Quiz has ended");
-                return;
+                player = quizService.joinMultiplayerRoom(sessionId, pending.username(), participantToken, pending.userId());
+            } else {
+                player = quizService.requireRoomParticipant(sessionId, participantToken);
+                if (player.getQuizSession().getPhase() != QuizPhase.LOBBY) {
+                    ctx.closeSession(1008, "Room access denied");
+                    return;
+                }
+                if (connections.stream().anyMatch(connection -> member.equals(connection.attribute(ROOM_CONNECTION)))) {
+                    ctx.closeSession(1008, player.getUser() == null ? "Room access denied" : QuizService.ACCOUNT_ALREADY_IN_ROOM);
+                    return;
+                }
             }
+            if (player.getUser() != null) ctx.attribute(PARTICIPANT_USER_ID, player.getUser().getId());
+            ctx.attribute(DELIVERED_QUESTION_IDS, new long[MAX_ROUNDS]);
         } catch (HttpResponseException e) {
-            ctx.closeSession(1008, "Room access denied");
+            ctx.closeSession(1008, QuizService.ACCOUNT_ALREADY_IN_ROOM.equals(e.getDetails().get("code"))
+                    ? QuizService.ACCOUNT_ALREADY_IN_ROOM : "Room access denied");
             return;
         }
         watchConnection(ctx);
@@ -192,12 +219,6 @@ public class QuizWebSocketController {
         var lobby = quizService.getLobbyStatus(sessionId, connectedTokens(connections));
         ctx.send(message("READY", lobby));
         broadcast(sessionId, message("PARTICIPANTS_UPDATED", lobby), ctx);
-        StartCountdown countdown = startCountdowns.get(sessionId);
-        if (countdown != null) {
-            ctx.send(countdownMessage(countdown.secondsLeft));
-        } else if (leaderboardRooms.contains(sessionId)) {
-            ctx.send(leaderboardMessage(quizService.getQuizSession(sessionId)));
-        }
     }
 
     private void watchConnection(WsContext ctx) {
@@ -222,11 +243,12 @@ public class QuizWebSocketController {
         try {
             if (message.equals("CLOCK")) {
                 ctx.send(message("CLOCK", Map.of("serverTime", System.currentTimeMillis())));
+            } else if (message.startsWith("PRESENTED:")) {
+                acknowledgePresentation(ctx, member, message.substring("PRESENTED:".length()));
             } else if (startCountdowns.containsKey(sessionId)) {
                 sendError(ctx, "Quiz countdown is active");
             } else if (message.equals("START")) {
-                Question question = quizService.startMultiplayerQuiz(sessionId, participantToken, connectedTokens(connections));
-                startCountdown(sessionId, connections, question, quizService.getQuizSession(sessionId).getNumberOfQuestions());
+                startQuiz(ctx, member, connections);
             } else if (message.equals("NEXT") || message.equals("CONTINUE")) {
                 advanceMultiplayerQuiz(member, connections, message.equals("CONTINUE"));
             } else if (message.startsWith("ANSWER:")) {
@@ -257,6 +279,38 @@ public class QuizWebSocketController {
 
     private void sendError(WsContext ctx, String reason) {
         ctx.send(message("ERROR", Map.of("message", reason)));
+    }
+
+    private void acknowledgePresentation(WsContext ctx, RoomConnection member, String roundText) {
+        int round;
+        try {
+            round = Integer.parseInt(roundText);
+        } catch (NumberFormatException e) {
+            throw new BadRequestResponse("Ugyldig runde.");
+        }
+        long[] delivered = ctx.attribute(DELIVERED_QUESTION_IDS);
+        if (round < 1 || round > delivered.length || delivered[round - 1] == 0) {
+            throw new BadRequestResponse("Ugyldig runde.");
+        }
+        Long userId = ctx.attribute(PARTICIPANT_USER_ID);
+        if (userId != null) {
+            quizService.acknowledgeMultiplayerPresentation(new Presentation(
+                    member.sessionId(), userId, round, delivered[round - 1]));
+        }
+    }
+
+    private void startQuiz(WsContext ctx, RoomConnection member, Set<WsContext> connections) {
+        QuizSession quiz;
+        try {
+            quiz = quizService.startMultiplayerQuiz(member.sessionId(), member.participantToken(), connectedTokens(connections));
+        } catch (HttpResponseException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            log.warn("Could not start quiz {}", member.sessionId(), e);
+            sendError(ctx, "Quizzen kunne ikke startes. Prøv igen.");
+            return;
+        }
+        startCountdown(member.sessionId(), connections, quiz.getQuestions().getFirst(), quiz.getNumberOfQuestions());
     }
 
     private void advanceMultiplayerQuiz(RoomConnection member, Set<WsContext> connections, boolean continueFromLeaderboard) {
@@ -430,8 +484,13 @@ public class QuizWebSocketController {
         long startedAtNanos = System.nanoTime();
         long deadline = serverTime + MULTIPLAYER_QUESTION_DURATION_MS;
         startQuestionTimer(sessionId, progress.current() - 1, startedAtNanos);
-        broadcast(sessionId, message("QUESTION", Map.of(
-                "question", questionView, "progress", progress, "serverTime", serverTime, "deadline", deadline)));
+        String questionMessage = message("QUESTION", Map.of(
+                "question", questionView, "progress", progress, "serverTime", serverTime, "deadline", deadline));
+        broadcast(sessionId, null, connection -> {
+            long[] delivered = connection.attribute(DELIVERED_QUESTION_IDS);
+            delivered[progress.current() - 1] = question.getId();
+            return questionMessage;
+        });
     }
 
 }

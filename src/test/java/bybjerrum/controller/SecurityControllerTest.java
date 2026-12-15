@@ -3,6 +3,7 @@ package bybjerrum.controller;
 import bybjerrum.config.ApplicationConfig;
 import bybjerrum.config.HibernateConfig;
 import bybjerrum.dao.CategoryDAO;
+import bybjerrum.dao.ContestantQuizSessionDAO;
 import bybjerrum.dao.QuestionDAO;
 import bybjerrum.entity.Answer;
 import bybjerrum.entity.Category;
@@ -198,6 +199,9 @@ class SecurityControllerTest {
         var second = login(EMAIL, PASSWORD);
         var other = register("other@example.test", "Peter", PASSWORD, PASSWORD);
         Response quiz = startQuiz(first.path("token"));
+        var participants = new ContestantQuizSessionDAO(HibernateConfig.getEntityManagerFactoryForTest());
+        String participantToken = quiz.path("participantToken");
+        assertNotNull(participants.getByToken(participantToken).getUser());
         long answer = quiz.jsonPath().getLong("round.question.answers[0].id");
         quizRequest(quiz, "answer").contentType("application/json").body(Map.of("answerId", answer))
                 .post().then().statusCode(200);
@@ -205,6 +209,7 @@ class SecurityControllerTest {
 
         var deleted = authenticated(first.path("token")).cookie(COOKIE, first.cookie(COOKIE)).delete("/auth/me");
         deleted.then().statusCode(204);
+        assertNull(participants.getByToken(participantToken).getUser());
         assertTrue(deleted.header("Set-Cookie").contains("Max-Age=0"));
         for (Response oldSession : List.of(first, second)) {
             account(oldSession.path("token")).then().statusCode(401);

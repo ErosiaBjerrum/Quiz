@@ -8,6 +8,9 @@ import bybjerrum.entity.Answer;
 import bybjerrum.entity.Category;
 import bybjerrum.entity.Difficulty;
 import bybjerrum.entity.Question;
+import bybjerrum.entity.QuizPhase;
+import bybjerrum.entity.QuizSession;
+import bybjerrum.entity.ScoringMode;
 import bybjerrum.security.TokenService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -16,6 +19,7 @@ import io.restassured.http.ContentType;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.hibernate.SessionFactory;
 
 import java.io.IOException;
 import java.net.URI;
@@ -26,6 +30,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -129,6 +134,16 @@ class QuizFiltersTest {
         JsonNode room = post("/quizzes/rooms", settings, 201);
         int sessionId = room.get("sessionId").asInt();
         String hostToken = room.get("participantToken").asText();
+        HibernateConfig.getEntityManagerFactoryForTest().unwrap(SessionFactory.class).inSession(em -> {
+            var lobby = em.find(QuizSession.class, sessionId);
+            assertEquals(QuizPhase.LOBBY, lobby.getPhase());
+            assertTrue(lobby.getQuestions().isEmpty());
+            assertEquals(5, lobby.getNumberOfQuestions());
+            assertEquals(ScoringMode.SPEED_BONUS, lobby.getScoringMode());
+            assertEquals(Set.of(Difficulty.VERY_EASY, Difficulty.VERY_HARD), lobby.getDifficultyFilters());
+            assertEquals(Set.of(firstCategory, secondCategory),
+                    Set.copyOf(lobby.getCategoryFilters().stream().map(Category::getId).toList()));
+        });
         JsonNode guest = post("/quizzes/rooms/join",
                 Map.of("username", "Gæst", "roomCode", room.get("roomCode").asText()), 200);
         assertFalse(guest.has("totalQuestions"));

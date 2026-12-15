@@ -19,6 +19,7 @@ public class QuizRoutes {
                 post(quizSetup(quizController::startQuiz));
                 get("{sessionId}/question", quizController::getCurrentQuestion);
                 post("{sessionId}/answer", quizController::submitAnswer);
+                post("{sessionId}/presented/{round}", quizController::acknowledgePresentation);
                 get("{sessionId}/status", quizController::getQuizStatus);
                 post("rooms", quizSetup(quizController::createMultiplayerRoom));
                 post("rooms/join", quizSetup(quizController::joinMultiplayerRoom));

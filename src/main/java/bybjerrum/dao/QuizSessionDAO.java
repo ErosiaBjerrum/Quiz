@@ -18,6 +18,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.BiFunction;
 
 @RequiredArgsConstructor
 public class QuizSessionDAO {
@@ -134,6 +135,24 @@ public class QuizSessionDAO {
         var ids = em.createNativeQuery("SELECT id FROM quizsession WHERE id = :id FOR UPDATE", Integer.class)
                 .setParameter("id", sessionId).getResultList();
         return ids.isEmpty() ? null : em.find(QuizSession.class, sessionId);
+    }
+
+    public <T> T withLockedRoomParticipants(int sessionId,
+            BiFunction<QuizSession, List<ContestantQuizSession>, T> action) {
+        return emf.unwrap(SessionFactory.class).fromTransaction(em -> {
+            QuizSession room = lockRoom(em, sessionId);
+            return action.apply(room, room == null ? List.of() : ContestantQuizSessionDAO.getAllBySessionId(em, sessionId));
+        });
+    }
+
+    public void abortMultiplayerRoom(int sessionId) {
+        emf.unwrap(SessionFactory.class).inTransaction(em -> {
+            QuizSession room = lockRoom(em, sessionId);
+            if (room != null && !room.isFinished()) {
+                room.setPhase(QuizPhase.FINISHED);
+                room.setFinished(true);
+            }
+        });
     }
 
     public QuizSession startMultiplayerRoom(int sessionId, Set<String> connectedTokens, RoomQuestionSelection selection) {

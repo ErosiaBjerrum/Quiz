@@ -440,12 +440,14 @@ public class QuizService {
 
     public void submitMultiplayerAnswer(
             int sessionId, String participantToken, Long answerId, long elapsedMillis) {
+        Presentation presentation = quizSessionDAO.withLockedRoomParticipants(sessionId, (room, players) ->
+                registerMultiplayerAnswer(requireMultiplayerRoom(room), findParticipant(players, participantToken),
+                        answerId, elapsedMillis));
+        presentations.enqueue(presentation);
+    }
 
-        ContestantQuizSession participation =
-                getParticipant(sessionId, participantToken);
-
-        QuizSession session = getMultiplayerRoom(sessionId);
-
+    private Presentation registerMultiplayerAnswer(QuizSession session, ContestantQuizSession participation,
+                                                      Long answerId, long elapsedMillis) {
         if (session.getPhase() != QuizPhase.QUESTION) {
             throw new BadRequestResponse("Question is not active");
         }
@@ -460,7 +462,7 @@ public class QuizService {
         Question question = session.getQuestions()
                 .get(session.getCurrentQuestionIndex());
 
-        Answer selected = AnswerOptions.forRound(sessionId, session.getCurrentQuestionIndex(), question).get(answerId);
+        Answer selected = AnswerOptions.forRound(session.getId(), session.getCurrentQuestionIndex(), question).get(answerId);
         if (selected == null) {
             throw new BadRequestResponse("Invalid answer ID");
         }
@@ -469,8 +471,7 @@ public class QuizService {
         participation.setAnswerElapsedMillis(elapsedMillis);
         participation.setAnsweredCurrentQuestion(true);
 
-        contestantQuizSessionDAO.update(participation);
-        presentations.enqueue(presentationFor(participation, session.getCurrentQuestionIndex() + 1, question.getId()));
+        return presentationFor(participation, session.getCurrentQuestionIndex() + 1, question.getId());
     }
 
     public boolean haveAllParticipantsAnswered(int sessionId) {
@@ -495,18 +496,16 @@ public class QuizService {
     public record RoundFeedback(long correctAnswerId, int current, int total, Set<String> correctTokens) {}
 
     public RoundFeedback finishMultiplayerQuestion(int sessionId) {
+        return quizSessionDAO.withLockedRoomParticipants(sessionId, this::scoreMultiplayerQuestion);
+    }
 
-        QuizSession session = quizSessionDAO.getById(sessionId);
-
+    private RoundFeedback scoreMultiplayerQuestion(QuizSession session, List<ContestantQuizSession> participants) {
         if (session == null || session.getPhase() != QuizPhase.QUESTION) {
             throw new BadRequestResponse("Question is not active");
         }
 
         Question question = session.getQuestions()
                 .get(session.getCurrentQuestionIndex());
-
-        List<ContestantQuizSession> participants =
-                contestantQuizSessionDAO.getAllBySessionId(sessionId);
 
         Set<String> correctTokens = new HashSet<>();
         for (ContestantQuizSession participant : participants) {
@@ -519,13 +518,11 @@ public class QuizService {
                         participant.getAnswerElapsedMillis());
 
                 participant.setScore(participant.getScore() + points);
-                contestantQuizSessionDAO.update(participant);
             }
         }
 
         session.setPhase(QuizPhase.RESULT);
-        quizSessionDAO.update(session);
-        var options = AnswerOptions.forRound(sessionId, session.getCurrentQuestionIndex(), question);
+        var options = AnswerOptions.forRound(session.getId(), session.getCurrentQuestionIndex(), question);
         return new RoundFeedback(AnswerOptions.idFor(options, findCorrectAnswer(question)),
                 session.getCurrentQuestionIndex() + 1, session.getNumberOfQuestions(), correctTokens);
     }
@@ -551,10 +548,11 @@ public class QuizService {
 
     public QuizSession requireMultiplayerResult(int sessionId, String participantToken) {
         QuizSession session = getMultiplayerRoom(sessionId);
+        validateMultiplayerResult(session, getParticipant(sessionId, participantToken));
+        return session;
+    }
 
-        ContestantQuizSession participant =
-                getParticipant(sessionId, participantToken);
-
+    private void validateMultiplayerResult(QuizSession session, ContestantQuizSession participant) {
         if (participant.getContestant().getId() != session.getHostContestantId()) {
             throw new ForbiddenResponse("Only the host can continue");
         }
@@ -562,39 +560,49 @@ public class QuizService {
         if (session.getPhase() != QuizPhase.RESULT) {
             throw new BadRequestResponse("Quiz is not showing results");
         }
-        return session;
     }
 
     public Question nextMultiplayerQuestion(int sessionId, String participantToken) {
-        QuizSession session = requireMultiplayerResult(sessionId, participantToken);
+        return quizSessionDAO.withLockedRoomParticipants(sessionId, (room, players) -> {
+            QuizSession session = requireMultiplayerRoom(room);
+            validateMultiplayerResult(session, findParticipant(players, participantToken));
+            return advanceMultiplayerRound(session, players);
+        });
+    }
 
+    private Question advanceMultiplayerRound(QuizSession session, List<ContestantQuizSession> players) {
         session.setCurrentQuestionIndex(session.getCurrentQuestionIndex() + 1);
 
         if (session.getCurrentQuestionIndex() >= session.getQuestions().size()) {
-            finishMultiplayerQuiz(session);
+            markFinished(session);
             return null;
         }
 
         session.setPhase(QuizPhase.QUESTION);
-        quizSessionDAO.update(session);
 
-        // Resets each player's answer status so they can answer the next question.
-        for (ContestantQuizSession p :
-                contestantQuizSessionDAO.getAllBySessionId(sessionId)) {
-            p.setAnsweredCurrentQuestion(false);
-            p.setSelectedAnswerId(null);
-            p.setAnswerElapsedMillis(null);
-            contestantQuizSessionDAO.update(p);
+        for (ContestantQuizSession player : players) {
+            player.setAnsweredCurrentQuestion(false);
+            player.setSelectedAnswerId(null);
+            player.setAnswerElapsedMillis(null);
         }
 
-        return session.getQuestions()
-                .get(session.getCurrentQuestionIndex());
+        Question question = session.getQuestions().get(session.getCurrentQuestionIndex());
+        question.getAnswers().size();
+        return question;
     }
 
     private void finishMultiplayerQuiz(QuizSession session) {
+        markFinished(session);
+        quizSessionDAO.update(session);
+    }
+
+    private void markFinished(QuizSession session) {
         session.setPhase(QuizPhase.FINISHED);
         session.setFinished(true);
-        quizSessionDAO.update(session);
+    }
+
+    public void abortMultiplayerQuiz(int sessionId) {
+        quizSessionDAO.abortMultiplayerRoom(sessionId);
     }
 
     public QuizSession getQuizSession(int sessionId) {
@@ -608,13 +616,20 @@ public class QuizService {
     }
 
     private QuizSession getMultiplayerRoom(int sessionId) {
-        QuizSession session = quizSessionDAO.getById(sessionId);
+        return requireMultiplayerRoom(quizSessionDAO.getById(sessionId));
+    }
 
+    private QuizSession requireMultiplayerRoom(QuizSession session) {
         if (session == null || session.getHostContestantId() == null) {
             throw new NotFoundResponse("Multiplayer room not found");
         }
 
         return session;
+    }
+
+    private ContestantQuizSession findParticipant(List<ContestantQuizSession> players, String token) {
+        return players.stream().filter(player -> player.getParticipantToken().equals(token)).findFirst()
+                .orElseThrow(() -> new ForbiddenResponse("Invalid participant token"));
     }
 
     private Answer findCorrectAnswer(Question question) {

@@ -632,6 +632,107 @@ class QuizWebSocketControllerTest {
     }
 
     @Test
+    void failingTheSecondScoreRollsBackBothScoresAndClosesTheRoom() throws Exception {
+        assertRoundWriteFailure(false);
+    }
+
+    @Test
+    void failingTheSecondResetRollsBackTheRoundAndClosesTheRoom() throws Exception {
+        assertRoundWriteFailure(true);
+    }
+
+    private void assertRoundWriteFailure(boolean nextRound) throws Exception {
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            JsonNode room = createRoom(http);
+            int sessionId = room.path("sessionId").asInt();
+            String guestToken = join(http, room.path("roomCode").asText(), "Gæst");
+            var players = new ContestantQuizSessionDAO(emf);
+            var sessions = new QuizSessionDAO(emf);
+            try (QuizSocket host = new QuizSocket(http, sessionId);
+                 QuizSocket guest = new QuizSocket(http, sessionId)) {
+                host.authenticate(ticket(room));
+                guest.authenticate(guestToken);
+                host.send("START");
+                long answer = answerId(host.await("QUESTION").path("question"), "Rigtigt");
+                guest.await("QUESTION");
+                int guestId = players.getByToken(guestToken).getId();
+                if (!nextRound) rejectParticipantWrite(guestId, "score = 0");
+                sendTogether(new SocketCommand(host, "ANSWER:" + answer),
+                        new SocketCommand(guest, "ANSWER:" + answer));
+                host.await("ANSWER_RECEIVED");
+                guest.await("ANSWER_RECEIVED");
+                if (nextRound) {
+                    host.await("FEEDBACK");
+                    guest.await("FEEDBACK");
+                    rejectParticipantWrite(guestId, "answeredcurrentquestion");
+                    host.send("NEXT");
+                }
+
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                while (!sessions.getById(sessionId).isFinished() && System.nanoTime() < deadline) Thread.sleep(25);
+                for (var player : players.getAllBySessionId(sessionId)) {
+                    assertEquals(nextRound ? 2 : 0, player.getScore());
+                    assertTrue(player.isAnsweredCurrentQuestion());
+                    assertNotNull(player.getSelectedAnswerId());
+                    assertNotNull(player.getAnswerElapsedMillis());
+                }
+                var saved = sessions.getById(sessionId);
+                assertEquals(0, saved.getCurrentQuestionIndex());
+                assertEquals(QuizPhase.FINISHED, saved.getPhase());
+                assertTrue(saved.isFinished());
+                for (QuizSocket socket : List.of(host, guest)) {
+                    assertEquals(1011, socket.closeCode.get(3, TimeUnit.SECONDS));
+                    socket.assertNoRoomEvents();
+                }
+            }
+        }
+    }
+
+    private void rejectParticipantWrite(int participantId, String allowedCondition) {
+        emf.unwrap(SessionFactory.class).inTransaction(em -> em.createNativeMutationQuery(
+                "ALTER TABLE contestantquizsession ADD CONSTRAINT test_round_write CHECK (id <> %d OR %s)"
+                        .formatted(participantId, allowedCondition)).executeUpdate());
+    }
+
+    @Test
+    void answersAtTheDeadlineFinalizeTheRoundOnlyOnce() throws Exception {
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            JsonNode room = createRoom(http);
+            int sessionId = room.path("sessionId").asInt();
+            String guestToken = join(http, room.path("roomCode").asText(), "Gæst");
+            try (QuizSocket host = new QuizSocket(http, sessionId);
+                 QuizSocket guest = new QuizSocket(http, sessionId)) {
+                host.authenticate(ticket(room));
+                guest.authenticate(guestToken);
+                host.send("START");
+                JsonNode first = host.await("QUESTION");
+                guest.await("QUESTION");
+                String correctAnswer = "ANSWER:" + answerId(first.path("question"), "Rigtigt");
+                host.send(correctAnswer);
+                host.await("ANSWER_RECEIVED");
+                Thread.sleep(Math.max(0, first.path("deadline").asLong() - System.currentTimeMillis() - 2));
+                guest.send(correctAnswer);
+                assertTrue(host.await("FEEDBACK").path("correct").asBoolean());
+                boolean guestScored = guest.await("FEEDBACK").path("correct").asBoolean();
+                var sessions = new QuizSessionDAO(emf);
+                var players = new ContestantQuizSessionDAO(emf);
+                assertEquals(QuizPhase.RESULT, sessions.getById(sessionId).getPhase());
+                assertEquals(2, players.getByToken(ticket(room)).getScore());
+                assertEquals(guestScored ? 2 : 0, players.getByToken(guestToken).getScore());
+
+                host.send("NEXT");
+                host.send("NEXT");
+                assertEquals(2, host.nextMessage("QUESTION").path("progress").path("current").asInt());
+                host.nextMessage("ERROR");
+                assertEquals(2, guest.await("QUESTION").path("progress").path("current").asInt());
+                assertEquals(1, sessions.getById(sessionId).getCurrentQuestionIndex());
+                host.assertNoRoomEvents();
+                guest.assertNoRoomEvents();
+            }
+        }
+    }
+
+    @Test
     void participantCanLeaveWithoutBlockingTheRoundAndHostCanEndTheQuiz() throws Exception {
 
         try (HttpClient http = HttpClient.newHttpClient()) {

@@ -12,6 +12,7 @@ import io.javalin.http.HttpResponseException;
 import io.javalin.http.BadRequestResponse;
 import io.javalin.websocket.WsConfig;
 import io.javalin.websocket.WsContext;
+import jakarta.persistence.PersistenceException;
 import lombok.extern.slf4j.Slf4j;
 
 import java.time.Duration;
@@ -139,7 +140,11 @@ public class QuizWebSocketController {
                 if (check != null) check.cancel(false);
                 if (connections.contains(ctx) && connections.remove(ctx) && connections.stream()
                         .noneMatch(connection -> member.equals(connection.attribute(ROOM_CONNECTION)))) {
-                    leaveQuiz(member, connections);
+                    try {
+                        leaveQuiz(member, connections);
+                    } catch (PersistenceException e) {
+                        abortRoom(member.sessionId(), connections, e);
+                    }
                 }
             }
         });
@@ -280,6 +285,24 @@ public class QuizWebSocketController {
             sendError(ctx, e.getMessage());
         } catch (NumberFormatException e) {
             sendError(ctx, "Invalid answer ID");
+        } catch (PersistenceException e) {
+            abortRoom(sessionId, connections, e);
+        }
+    }
+
+    private void abortRoom(int sessionId, Set<WsContext> connections, PersistenceException failure) {
+        log.warn("Aborting quiz {} after a database error ({})", sessionId, failure.getClass().getSimpleName());
+        stopCountdown(sessionId);
+        cancelQuestionTimer(sessionId);
+        leaderboardRooms.remove(sessionId);
+        rooms.remove(sessionId, connections);
+        for (WsContext connection : connections) {
+            if (connection.session.isOpen()) connection.closeSession(1011, "Quiz interrupted");
+        }
+        try {
+            quizService.abortMultiplayerQuiz(sessionId);
+        } catch (PersistenceException e) {
+            log.warn("Could not persist the interruption of quiz {} ({})", sessionId, e.getClass().getSimpleName());
         }
     }
 
@@ -447,6 +470,8 @@ public class QuizWebSocketController {
                 - (System.nanoTime() - startedAtNanos);
         ScheduledFuture<?> task = timer.schedule(() -> {
             synchronized (connections) {
+                QuestionTimer current = questionTimers.get(sessionId);
+                if (current == null || current.startedAtNanos() != startedAtNanos) return;
                 try {
                     QuizSession session = quizService.getQuizSession(sessionId);
 
@@ -455,8 +480,8 @@ public class QuizWebSocketController {
                         finishAndBroadcastQuestion(sessionId);
                     }
 
-                } catch (Exception e) {
-                    System.out.println("Timer: " + e.getMessage());
+                } catch (PersistenceException e) {
+                    abortRoom(sessionId, connections, e);
                 }
             }
         }, Math.max(0, remainingNanos), TimeUnit.NANOSECONDS);

@@ -450,9 +450,23 @@ class QuizServiceTest {
                 .get(5, TimeUnit.SECONDS);
 
         assertTrue(quizService.haveAllParticipantsAnswered(session.getId()));
-        quizService.finishMultiplayerQuestion(session.getId());
+        var startScoring = new CompletableFuture<Integer>();
+        var firstFinish = startScoring.thenApplyAsync(this::finishRoundStatus);
+        var secondFinish = startScoring.thenApplyAsync(this::finishRoundStatus);
+        startScoring.complete(session.getId());
+        assertEquals(List.of(200, 400), List.of(firstFinish.get(5, TimeUnit.SECONDS),
+                secondFinish.get(5, TimeUnit.SECONDS)).stream().sorted().toList());
         assertEquals(List.of(new QuizService.Standing("Host", 1_000, 1),
                 new QuizService.Standing("Player2", 500, 2)), quizService.getMultiplayerStandings(session.getId()));
+    }
+
+    private int finishRoundStatus(int sessionId) {
+        try {
+            quizService.finishMultiplayerQuestion(sessionId);
+            return 200;
+        } catch (HttpResponseException e) {
+            return e.getStatus();
+        }
     }
 
     @Test

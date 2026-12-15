@@ -446,17 +446,34 @@ public class QuizService {
         presentations.enqueue(presentation);
     }
 
+    public enum AnswerRejection {
+        INVALID_ANSWER_ID("Invalid answer ID"),
+        QUESTION_DEADLINE_PASSED("Question deadline has passed"),
+        QUESTION_NOT_ACTIVE("Question is not active"),
+        ALREADY_ANSWERED("Already answered");
+
+        private final String message;
+
+        AnswerRejection(String message) {
+            this.message = message;
+        }
+
+        public BadRequestResponse response() {
+            return new BadRequestResponse(message, Map.of("code", name()));
+        }
+    }
+
     private Presentation registerMultiplayerAnswer(QuizSession session, ContestantQuizSession participation,
                                                       Long answerId, long elapsedMillis) {
         if (session.getPhase() != QuizPhase.QUESTION) {
-            throw new BadRequestResponse("Question is not active");
+            throw AnswerRejection.QUESTION_NOT_ACTIVE.response();
         }
         if (elapsedMillis < 0 || elapsedMillis > MULTIPLAYER_QUESTION_DURATION_MS) {
-            throw new BadRequestResponse("Question deadline has passed");
+            throw AnswerRejection.QUESTION_DEADLINE_PASSED.response();
         }
 
         if (participation.isAnsweredCurrentQuestion()) {
-            throw new BadRequestResponse("Already answered");
+            throw AnswerRejection.ALREADY_ANSWERED.response();
         }
 
         Question question = session.getQuestions()
@@ -464,7 +481,7 @@ public class QuizService {
 
         Answer selected = AnswerOptions.forRound(session.getId(), session.getCurrentQuestionIndex(), question).get(answerId);
         if (selected == null) {
-            throw new BadRequestResponse("Invalid answer ID");
+            throw AnswerRejection.INVALID_ANSWER_ID.response();
         }
 
         participation.setSelectedAnswerId(selected.getId());

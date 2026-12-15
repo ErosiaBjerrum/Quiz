@@ -47,7 +47,9 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -839,6 +841,62 @@ class QuizWebSocketControllerTest {
                 assertEquals(QuizPhase.RESULT, sessions.getById(secondId).getPhase());
             }
         }
+    }
+
+    @Test
+    void answerRejectionsSendStableCodesAndKeepLegacyMessages() throws Exception {
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            var session = new QuizSession(5, Difficulty.EASY, null);
+            session.getDifficultyFilters().add(Difficulty.EASY);
+            var room = new QuizSessionDAO(emf).createMultiplayerRoom(session, new Contestant("Vært"), null);
+            int sessionId = session.getId();
+            try (QuizSocket host = roomCleanupSocket(http, sessionId);
+                 QuizSocket guest = roomCleanupSocket(http, sessionId)) {
+                host.authenticate(room.getParticipantToken());
+                guest.authenticate(cleanupController.prepareRoomJoin(session.getRoomCode(), "Gæst")
+                        .participantToken());
+                host.send("ANSWER:1");
+                assertAnswerError(host, "QUESTION_NOT_ACTIVE", "Question is not active");
+                host.send("START");
+                JsonNode question = host.await("QUESTION");
+                guest.await("QUESTION");
+                String answer = "ANSWER:" + answerId(question.path("question"), "Rigtigt");
+                host.send(answer + ":0");
+                assertAnswerError(host, "INVALID_ANSWER_ID", "Invalid answer ID");
+                host.send("ANSWER:0");
+                assertAnswerError(host, "INVALID_ANSWER_ID", "Invalid answer ID");
+                host.send(answer);
+                host.await("ANSWER_RECEIVED");
+                host.send(answer);
+                assertAnswerError(host, "ALREADY_ANSWERED", "Already answered");
+
+                // Hold the timeout task so a late answer reaches the deadline check before the round closes.
+                var timer = QuizWebSocketController.class.getDeclaredField("timer");
+                timer.setAccessible(true);
+                var held = new CountDownLatch(1);
+                var release = new CountDownLatch(1);
+                ((ScheduledExecutorService) timer.get(cleanupController)).submit(() -> {
+                    held.countDown();
+                    return release.await(40, TimeUnit.SECONDS);
+                });
+                try {
+                    assertTrue(held.await(2, TimeUnit.SECONDS));
+                    Thread.sleep(Math.max(0, question.path("deadline").asLong() - System.currentTimeMillis() + 100));
+                    guest.send(answer);
+                    assertAnswerError(guest, "QUESTION_DEADLINE_PASSED", "Question deadline has passed");
+                    guest.send("UNKNOWN");
+                    assertEquals(json.valueToTree(Map.of("message", "Unknown command")), guest.await("ERROR"));
+                } finally {
+                    release.countDown();
+                }
+                assertFalse(guest.await("FEEDBACK").path("correct").asBoolean());
+                assertTrue(host.await("FEEDBACK").path("correct").asBoolean());
+            }
+        }
+    }
+
+    private void assertAnswerError(QuizSocket player, String code, String message) throws InterruptedException {
+        assertEquals(json.valueToTree(Map.of("code", code, "message", message)), player.await("ERROR"));
     }
 
     @Test

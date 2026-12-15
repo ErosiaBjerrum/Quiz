@@ -7,6 +7,7 @@ import bybjerrum.entity.QuizPhase;
 import bybjerrum.entity.QuizSession;
 import bybjerrum.mapper.QuestionMapper;
 import bybjerrum.service.QuizService;
+import bybjerrum.service.QuizService.AnswerRejection;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.javalin.http.HttpResponseException;
 import io.javalin.http.BadRequestResponse;
@@ -328,14 +329,19 @@ public class QuizWebSocketController {
             } else if (message.equals("NEXT") || message.equals("CONTINUE")) {
                 advanceMultiplayerQuiz(member, connections, message.equals("CONTINUE"));
             } else if (message.startsWith("ANSWER:")) {
-                long answerId = Long.parseLong(message.substring("ANSWER:".length()));
+                long answerId;
+                try {
+                    answerId = Long.parseLong(message.substring("ANSWER:".length()));
+                } catch (NumberFormatException e) {
+                    throw AnswerRejection.INVALID_ANSWER_ID.response();
+                }
                 QuestionTimer questionTimer = questionTimers.get(sessionId);
                 if (questionTimer == null) {
-                    throw new BadRequestResponse("Question is not active");
+                    throw AnswerRejection.QUESTION_NOT_ACTIVE.response();
                 }
                 long elapsedNanos = receivedAtNanos - questionTimer.startedAtNanos();
                 if (elapsedNanos < 0 || elapsedNanos > TimeUnit.MILLISECONDS.toNanos(MULTIPLAYER_QUESTION_DURATION_MS)) {
-                    throw new BadRequestResponse("Question deadline has passed");
+                    throw AnswerRejection.QUESTION_DEADLINE_PASSED.response();
                 }
                 quizService.submitMultiplayerAnswer(sessionId, participantToken, answerId,
                         TimeUnit.NANOSECONDS.toMillis(elapsedNanos));
@@ -347,9 +353,11 @@ public class QuizWebSocketController {
                 sendError(ctx, "Unknown command");
             }
         } catch (HttpResponseException e) {
-            sendError(ctx, e.getMessage());
-        } catch (NumberFormatException e) {
-            sendError(ctx, "Invalid answer ID");
+            if (message.startsWith("ANSWER:") && e.getDetails().get("code") instanceof String code) {
+                ctx.send(message("ERROR", Map.of("message", e.getMessage(), "code", code)));
+            } else {
+                sendError(ctx, e.getMessage());
+            }
         } catch (PersistenceException e) {
             abortRoom(sessionId, connections, e);
         }

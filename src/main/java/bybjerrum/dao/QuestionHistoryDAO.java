@@ -62,7 +62,7 @@ public class QuestionHistoryDAO {
 
             em.createNativeMutationQuery("""
                     INSERT INTO user_question_history (user_id, question_id, last_seen_at, view_count)
-                    VALUES (:userId, :questionId, :seenAt, 1)
+                    VALUES (:userId, coalesce((SELECT original_id FROM question WHERE id = :questionId), :questionId), :seenAt, 1)
                     ON CONFLICT (question_id, user_id) DO UPDATE SET
                         last_seen_at = greatest(user_question_history.last_seen_at, excluded.last_seen_at),
                         view_count = user_question_history.view_count + 1

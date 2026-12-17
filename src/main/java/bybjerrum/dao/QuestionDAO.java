@@ -6,12 +6,14 @@ import bybjerrum.entity.Question;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
 import jakarta.persistence.TypedQuery;
+import bybjerrum.entity.QuestionImage;
 import lombok.RequiredArgsConstructor;
 
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 
 @RequiredArgsConstructor
 public class QuestionDAO {
@@ -31,23 +33,16 @@ public class QuestionDAO {
         try (EntityManager em = emf.createEntityManager()) {
             return new HashSet<>(
                     em.createQuery(
-                            "SELECT DISTINCT q FROM Question q LEFT JOIN FETCH q.answers",
+                            "SELECT DISTINCT q FROM Question q JOIN FETCH q.category LEFT JOIN FETCH q.answers WHERE q.active AND NOT q.replaced",
                             Question.class
                     ).getResultList()
             );
         }
     }
 
-    public Question getByText(String text) {
+    public QuestionImage getImage(UUID id) {
         try (EntityManager em = emf.createEntityManager()) {
-            return em.createQuery(
-                            "SELECT q FROM Question q WHERE q.text = :text",
-                            Question.class
-                    )
-                    .setParameter("text", text)
-                    .getResultStream()
-                    .findFirst()
-                    .orElse(null);
+            return em.find(QuestionImage.class, id);
         }
     }
 
@@ -72,7 +67,7 @@ public class QuestionDAO {
 
     private <T> TypedQuery<T> filteredQuery(EntityManager em, String select, Class<T> resultType,
                                             Collection<Difficulty> difficulties, Collection<Category> categories) {
-        String jpql = select + " WHERE q.difficulty IS NOT NULL";
+        String jpql = select + " WHERE q.difficulty IS NOT NULL AND q.active AND NOT q.replaced";
         if (!difficulties.isEmpty()) jpql += " AND q.difficulty IN :difficulties";
         if (!categories.isEmpty()) jpql += " AND q.category IN :categories";
         TypedQuery<T> query = em.createQuery(jpql, resultType);

@@ -83,6 +83,10 @@ class QuestionHistorySchemaTest {
             }
             assertEquals(List.of("0"), query(connection, "SELECT count(*) FROM quiz_question_receipt"));
 
+            execute(connection, Files.readString(Path.of("docs/add-question-administration.sql")));
+            assertEquals(List.of("2"), query(connection, """
+                    SELECT count(*) FROM question WHERE active AND NOT replaced AND original_id IS NULL AND image_id IS NULL
+                    """));
             try (SessionFactory database = createMapping(url, "validate")) {
                 verifyMapping(database);
                 verifyConstraints(connection);
@@ -143,6 +147,7 @@ class QuestionHistorySchemaTest {
             assertEquals(List.of("3"), query(connection, """
                     SELECT presented_rounds FROM quiz_question_receipt WHERE quiz_session_id = 2 AND user_id = 1
                     """));
+            execute(connection, Files.readString(Path.of("docs/add-question-administration.sql")));
             try (SessionFactory database = createMapping(url, "validate")) {
                 new QuestionHistoryDAO(database).recordPresentation(new Presentation(2, 1, 1, 2), SEEN_AT);
             }
@@ -307,6 +312,7 @@ class QuestionHistorySchemaTest {
             String row = table.equals("contestantquizsession")
                     ? "to_jsonb(t) - 'last_presented_round'" : "to_jsonb(t)";
             if (table.equals("contestantquizsession") && !includeAccountLink) row += " - 'user_id'";
+            if (table.equals("question")) row += " - 'active' - 'replaced' - 'image_id' - 'original_id'";
             snapshot.put(table, query(connection, "SELECT (" + row + ")::text FROM " + table + " t ORDER BY 1"));
         }
         return snapshot;

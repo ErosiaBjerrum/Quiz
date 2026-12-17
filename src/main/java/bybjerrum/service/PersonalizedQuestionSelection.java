@@ -50,13 +50,13 @@ public class PersonalizedQuestionSelection {
         }
 
         Instant referenceTime = clock.instant();
-        var questionIds = candidates.stream().map(Question::getId).collect(toSet());
+        var questionIds = candidates.stream().map(Question::historyId).collect(toSet());
         var historyByQuestion = findHistory.apply(userIds, questionIds).stream()
                 .collect(groupingBy(Entry::questionId));
 
         var priorities = new HashMap<Question, QuestionSelection.Priority>();
         for (Question question : candidates) {
-            var history = historyByQuestion.getOrDefault(question.getId(), List.of());
+            var history = historyByQuestion.getOrDefault(question.historyId(), List.of());
             priorities.put(question, new QuestionSelection.Priority(
                     !history.isEmpty(), groupLoad(history, userIds.size(), referenceTime)));
         }

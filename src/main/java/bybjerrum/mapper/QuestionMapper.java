@@ -26,9 +26,15 @@ public class QuestionMapper {
                 question.getId(),
                 question.getText(),
                 question.getDifficulty(),
+                question.getCategory() == null ? null : question.getCategory().getName(),
                 question.getDifficulty().getBasePoints(),
-                shuffledOptions(question, sessionId, roundIndex)
+                shuffledOptions(question, sessionId, roundIndex),
+                imagePath(question)
         );
+    }
+
+    public static String imagePath(Question question) {
+        return question.getImageId() == null ? null : "/questions/images/" + question.getImageId();
     }
 
     private static List<AnswerResponseDTO> shuffledOptions(Question question, int sessionId, int roundIndex) {

@@ -5,7 +5,6 @@ import io.javalin.apibuilder.EndpointGroup;
 import lombok.RequiredArgsConstructor;
 
 import static io.javalin.apibuilder.ApiBuilder.get;
-import static io.javalin.apibuilder.ApiBuilder.post;
 
 @RequiredArgsConstructor
 public class QuestionRoutes {
@@ -15,7 +14,7 @@ public class QuestionRoutes {
     public EndpointGroup getRoutes() {
         return () -> {
             get("/questions", questionController::getAllQuestions);
-            post("/questions/import", questionController::importQuestions);
+            get("/questions/images/{id}", questionController::getImage);
         };
     }
 

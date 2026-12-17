@@ -68,7 +68,7 @@ class QuizFiltersTest {
                 }
             }
         }
-        app = new ApplicationConfig().createApp(emf, List::of, new TokenService("test-secret")).start(0);
+        app = new ApplicationConfig().createApp(emf, new TokenService("test-secret")).start(0);
     }
 
     @AfterAll
@@ -93,9 +93,13 @@ class QuizFiltersTest {
             assertEquals(i + 1, round.path("progress").path("current").asInt());
             assertEquals(10, round.path("progress").path("total").asInt());
             JsonNode question = round.path("question");
+            Set<String> fields = new HashSet<>();
+            question.fieldNames().forEachRemaining(fields::add);
+            assertEquals(Set.of("id", "text", "difficulty", "category", "basePoints", "answers"), fields);
             assertTrue(ids.add(question.get("id").asLong()));
             String text = question.get("text").asText();
             assertTrue(text.startsWith("Natur") || text.startsWith("Historie"), text);
+            assertEquals(text.startsWith("Natur") ? "Natur" : "Historie", question.path("category").asText());
             if (text.startsWith("Natur")) nature++;
             int points = pointsFor(question);
             assertEquals(points, question.path("basePoints").intValue());
@@ -112,7 +116,6 @@ class QuizFiltersTest {
                 assertEquals(30, result.path("maxScore").asInt());
                 assertEquals(30, result.path("totalScore").asInt());
             } else {
-                assertEquals(5, round.path("question").size());
                 assertEquals(2, round.path("question").path("answers").size());
                 for (JsonNode answer : round.path("question").path("answers")) {
                     assertEquals(2, answer.size());

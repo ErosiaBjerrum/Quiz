@@ -52,7 +52,7 @@ class QuestionPresentationTest {
         var emf = HibernateConfig.getEntityManagerFactoryForTest();
         database = emf.unwrap(SessionFactory.class);
         auth = new AuthSessions(emf, TOKENS, CLOCK);
-        app = new ApplicationConfig().createApp(emf, List::of, TOKENS, CLOCK, false).start(0);
+        app = new ApplicationConfig().createApp(emf, TOKENS, CLOCK, false).start(0);
     }
 
     @AfterAll

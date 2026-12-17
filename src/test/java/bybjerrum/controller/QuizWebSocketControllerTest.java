@@ -18,7 +18,6 @@ import bybjerrum.entity.QuizPhase;
 import bybjerrum.entity.QuizSession;
 import bybjerrum.entity.User;
 import bybjerrum.entity.UserQuestionHistory;
-import bybjerrum.provider.QuestionProvider;
 import bybjerrum.security.AuthSessions;
 import bybjerrum.security.TokenService;
 import bybjerrum.service.QuizService;
@@ -81,10 +80,9 @@ class QuizWebSocketControllerTest {
             questions.create(question);
         }
 
-        QuestionProvider testProvider = List::of;
 
         app = new ApplicationConfig()
-                .createApp(emf, testProvider, new TokenService("test-secret"));
+                .createApp(emf, new TokenService("test-secret"));
         QuizService service = new QuizService(new QuizSessionDAO(emf),
                 new ContestantQuizSessionDAO(emf), new QuestionDAO(emf),
                 new PersonalizedQuestionSelection(new QuestionHistoryDAO(emf), Clock.systemUTC()),
@@ -283,7 +281,7 @@ class QuizWebSocketControllerTest {
                 return question.getId();
             });
             app.stop();
-            app = new ApplicationConfig().createApp(emf, List::of, new TokenService("test-secret")).start(0);
+            app = new ApplicationConfig().createApp(emf, new TokenService("test-secret")).start(0);
 
             var sessions = new QuizSessionDAO(emf);
             for (int id : List.of(lobbyId, playingId)) {

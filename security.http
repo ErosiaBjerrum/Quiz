@@ -37,10 +37,9 @@ X-BornQuiz-Auth: 1
 POST {{api}}/auth/logout
 X-BornQuiz-Auth: 1
 
-### Importér spørgsmål som administrator i den lokale database
-POST {{api}}/questions/import
+### Se spørgsmålsbanken som administrator i den lokale database
+GET {{api}}/admin/questions?pageSize=25
 Authorization: Bearer {{accessToken}}
-Content-Type: application/json
 
 {
   "amount": 20,

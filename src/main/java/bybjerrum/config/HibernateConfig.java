@@ -55,6 +55,7 @@ public class HibernateConfig {
 
     static void getAnnotationConfiguration(Configuration configuration) {
         configuration.addAnnotatedClass(Question.class);
+        configuration.addAnnotatedClass(QuestionImage.class);
         configuration.addAnnotatedClass(Answer.class);
         configuration.addAnnotatedClass(Category.class);
         configuration.addAnnotatedClass(Contestant.class);

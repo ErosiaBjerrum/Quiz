@@ -207,7 +207,8 @@ public class SecurityController {
     private static Map<String, Object> account(User user) {
         return Map.of("id", user.getId(), "email", user.getEmail(), "displayName", user.getDisplayName(),
                 "createdAt", user.getCreatedAt().toString(),
-                "loginMethod", user.getGoogleSubject() == null ? "email" : "google");
+                "loginMethod", user.getGoogleSubject() == null ? "email" : "google",
+                "role", user.getRole());
     }
 
     private void setCookie(Context ctx, String token, long maxAge) {

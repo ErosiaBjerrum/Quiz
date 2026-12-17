@@ -46,7 +46,7 @@ class SecurityControllerTest {
     void start() {
         clock = new TestClock();
         app = new ApplicationConfig().createApp(
-                HibernateConfig.getEntityManagerFactoryForTest(), List::of,
+                HibernateConfig.getEntityManagerFactoryForTest(),
                 new TokenService("test-secret", clock), clock, false, credential -> {
                     GoogleLogin.Identity identity = googleCredentials.get(credential);
                     if (identity == null) throw GoogleLogin.invalidLogin();
@@ -252,7 +252,7 @@ class SecurityControllerTest {
         registered.then().statusCode(201).body("user.email", equalTo(EMAIL))
                 .body("user.displayName", equalTo("Æble Ø")).body("user.loginMethod", equalTo("google"));
         String token = registered.path("token");
-        authenticated(token).post("/questions/import").then().statusCode(403);
+        authenticated(token).post("/admin/questions/import").then().statusCode(403);
         login(EMAIL, PASSWORD).then().statusCode(401);
         googleRegister(first, registrationId, "Gentaget").then().statusCode(401);
         account(token).then().statusCode(200).body("loginMethod", equalTo("google"));

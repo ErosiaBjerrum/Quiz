@@ -6,7 +6,6 @@ import bybjerrum.config.HibernateConfig;
 import bybjerrum.dao.CategoryDAO;
 import bybjerrum.dao.QuestionDAO;
 import bybjerrum.entity.*;
-import bybjerrum.provider.QuestionProvider;
 import bybjerrum.security.TokenService;
 import io.javalin.Javalin;
 import io.restassured.http.ContentType;
@@ -66,10 +65,9 @@ class QuizControllerTest {
             questionDAO.create(question);
         }
 
-        QuestionProvider testProvider = List::of;
 
         app = new ApplicationConfig()
-                .createApp(emf, testProvider, new TokenService("test-secret"))
+                .createApp(emf, new TokenService("test-secret"))
                 .start(0);
     }
 

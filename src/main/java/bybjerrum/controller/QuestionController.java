@@ -1,38 +1,27 @@
+
 package bybjerrum.controller;
 
 import bybjerrum.dao.QuestionDAO;
 import bybjerrum.mapper.QuestionMapper;
-import bybjerrum.service.QuestionImportService;
 import io.javalin.http.Context;
-import java.util.Map;
+import io.javalin.http.NotFoundResponse;
 import lombok.RequiredArgsConstructor;
 
+import java.util.UUID;
 
 @RequiredArgsConstructor
 public class QuestionController {
-
     private final QuestionDAO questionDAO;
-    private final QuestionImportService questionImportService;
 
     public void getAllQuestions(Context ctx) {
-        var questions = questionDAO.get();
-
-        var response = questions.stream()
-                .map(QuestionMapper::toDTO)
-                .toList();
-
-        ctx.json(response);
+        ctx.json(questionDAO.get().stream().map(QuestionMapper::toDTO).toList());
     }
 
-    public void importQuestions(Context ctx) {
-
-        questionImportService.importQuestions();
-
-        ctx.status(201).json(
-                Map.of(
-                        "message", "Questions imported successfully"
-                )
-        );
+    public void getImage(Context ctx) {
+        var image = questionDAO.getImage(UUID.fromString(ctx.pathParam("id")));
+        if (image == null) throw new NotFoundResponse("Billedet findes ikke.");
+        ctx.header("X-Content-Type-Options", "nosniff");
+        ctx.header("Cache-Control", "public, max-age=86400, immutable");
+        ctx.contentType(image.getMediaType()).result(image.getContent());
     }
-
 }

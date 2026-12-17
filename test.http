@@ -11,6 +11,6 @@ X-BornQuiz-Auth: 1
   "password": "{{adminPassword}}"
 }
 
-### Import questions into production after deployment approval
-POST {{api}}/questions/import
+### Read the question bank as administrator
+GET {{api}}/admin/questions?pageSize=25
 Authorization: Bearer {{adminAccessToken}}

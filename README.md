@@ -36,8 +36,6 @@ React is the application's browser interface. It runs separately from the Java A
 Browser / API client
        |
        +-- REST --> Routes --> Controllers --> Services --> DAOs --> PostgreSQL
-       |                                          |
-       |                                          +--> QuestionProvider --> OpenTDB
        |
        +-- WebSocket --> QuizWebSocketController --> QuizService
 ```
@@ -50,7 +48,7 @@ I use separate controllers, services and DAOs. This keeps HTTP handling, quiz lo
 
 **Question imports**
 
-Questions currently come from OpenTDB. I use a `QuestionProvider` interface so another question source can be added later without changing the import service. The import also checks for existing questions to avoid importing the same text twice.
+Administrators create Danish questions or import JSON from the BornQuiz administration page. The backend validates every draft and repeats duplicate checks inside the import transaction. [Import format](../quiz-frontend/QUESTION-IMPORT-FORMAT.md)
 
 **Multiplayer**
 
@@ -66,7 +64,7 @@ Quiz setup accepts an optional access JWT. For signed-in players the backend rea
 
 **Role-based access control**
 
-Registered accounts have either the `USER` or `ADMIN` role. New accounts receive `USER` by default, and registration requests cannot assign administrator privileges. An authorized database operator assigns the role to a known account. The question import endpoint checks the active session and the account's current role. Missing or invalid authentication receives 401. Authenticated non-administrators receive 403.
+Registered accounts have either the `USER` or `ADMIN` role. New accounts receive `USER` by default, and registration requests cannot assign administrator privileges. An authorized database operator assigns the role to a known account. Every administrative endpoint checks the active session and the account's current role. Missing or invalid authentication receives 401. Authenticated non-administrators receive 403.
 
 **Secret management**
 
@@ -105,7 +103,12 @@ The backend runs on port `7070` by default for local development. The production
 | Method | Endpoint | Purpose |
 |---|---|---|
 | GET | `/questions` | Get stored questions |
-| POST | `/questions/import` | Import questions from OpenTDB (valid JWT and `ADMIN` role required) |
+| GET | `/questions/images/{id}` | Serve a stored quiz illustration |
+| GET | `/admin/categories`, `/admin/questions` | List categories and read a filtered page with answer keys as administrator |
+| POST | `/admin/categories`, `/admin/questions` | Create a category or question as administrator |
+| PUT | `/admin/questions/{id}` | Save an edited version as administrator |
+| PATCH | `/admin/questions/{id}/difficulty`, `/admin/questions/{id}/active` | Step difficulty or change availability as administrator |
+| POST | `/admin/questions/import/preview`, `/admin/questions/import` | Validate a JSON batch or commit the selected questions as administrator |
 | GET | `/categories` | List the categories available for quiz setup |
 | POST | `/quizzes` | Start a singleplayer quiz |
 | GET | `/quizzes/{sessionId}/question` | Get the current singleplayer question |
@@ -277,7 +280,7 @@ Run the shared `Main` configuration in IntelliJ. Javalin starts on port `7070`. 
 
 To check the local API and database connection, request `http://localhost:7070/categories`. The API returns HTTP 404 at its root path.
 
-When starting with an empty database, questions must be imported before a quiz can be played:
+When starting with an empty database, add questions before playing a quiz.
 
 1. Register a user through `POST /auth/register`.
 2. Verify the account through its authenticated response. As an authorized operator, grant the role to that account in the local database using its exact normalized email:
@@ -288,7 +291,7 @@ When starting with an empty database, questions must be imported before a quiz c
 
 3. Log in through `POST /auth/login` to obtain a JWT.
 4. Verify the token through `GET /auth/me` using the `Authorization: Bearer <token>` header.
-5. Import questions through `POST /questions/import` using the same authorization header.
+5. Sign in to BornQuiz and open **Administration**. Create questions or import a [JSON file](../quiz-frontend/QUESTION-IMPORT-FORMAT.md).
 
 Use `security.http` for local authentication examples. Replace placeholders only when running requests and keep real passwords and JWTs out of commits.
 
@@ -345,4 +348,4 @@ Before deployment, decide how long to retain participant tokens and expired refr
 
 Verify the two production origins, cookie attributes, credentialed CORS, the forwarded client address and refresh-cookie behavior through Caddy before releasing. Coordinate the database transition with image deployment because the existing backend and frontend use the old account contract. Old access tokens lack a session ID and require a new login. Expired sessions are rejected immediately. Operational cleanup of expired rows remains a database maintenance task.
 
-Administrative question imports are performed through authenticated HTTP requests rather than a dedicated admin frontend.
+For question administration, apply [the additive migration](docs/add-question-administration.sql) to the current database before starting the new backend. Existing questions become active without images and retain their ids and relations. [Deployment and rollback](../quiz-frontend/ADMIN-IMPLEMENTATION.md#deployment)

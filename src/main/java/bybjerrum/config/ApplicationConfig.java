@@ -1,14 +1,13 @@
 package bybjerrum.config;
 
 import bybjerrum.controller.QuestionController;
+import bybjerrum.controller.QuestionAdminController;
 import bybjerrum.controller.QuizWebSocketController;
 import bybjerrum.dao.CategoryDAO;
 import bybjerrum.dao.QuestionDAO;
 import bybjerrum.dao.QuestionHistoryDAO;
-import bybjerrum.provider.QuestionProvider;
-import bybjerrum.provider.TdbQuestionProvider;
 import bybjerrum.routes.QuestionRoutes;
-import bybjerrum.service.QuestionImportService;
+import bybjerrum.service.QuestionAdminService;
 import bybjerrum.service.QuestionPresentationService;
 import bybjerrum.service.PersonalizedQuestionSelection;
 import bybjerrum.controller.QuizController;
@@ -20,11 +19,8 @@ import bybjerrum.controller.SecurityController;
 import bybjerrum.dao.UserDAO;
 import bybjerrum.security.TokenService;
 import bybjerrum.routes.SecurityRoutes;
-import bybjerrum.entity.Role;
-import bybjerrum.entity.User;
 import bybjerrum.controller.CategoryController;
 import bybjerrum.routes.CategoryRoutes;
-import io.javalin.http.ForbiddenResponse;
 import bybjerrum.security.AuthSessions;
 import bybjerrum.security.GoogleLogin;
 import bybjerrum.security.GoogleIdTokens;
@@ -43,7 +39,6 @@ public class ApplicationConfig {
 
         Javalin app = createApp(
                 emf,
-                new TdbQuestionProvider(),
                 new TokenService()
         );
 
@@ -53,19 +48,18 @@ public class ApplicationConfig {
 
     public Javalin createApp(
             EntityManagerFactory emf,
-            QuestionProvider questionProvider,
             TokenService tokenService
     ) {
-        return createApp(emf, questionProvider, tokenService, Clock.systemUTC(), System.getenv("DEPLOYED") != null);
+        return createApp(emf, tokenService, Clock.systemUTC(), System.getenv("DEPLOYED") != null);
     }
 
-    public Javalin createApp(EntityManagerFactory emf, QuestionProvider questionProvider, TokenService tokenService,
+    public Javalin createApp(EntityManagerFactory emf, TokenService tokenService,
                              Clock clock, boolean deployed) {
         var googleVerifier = GoogleIdTokens.configured(System.getenv("GOOGLE_CLIENT_ID"), clock);
-        return createApp(emf, questionProvider, tokenService, clock, deployed, googleVerifier);
+        return createApp(emf, tokenService, clock, deployed, googleVerifier);
     }
 
-    public Javalin createApp(EntityManagerFactory emf, QuestionProvider questionProvider, TokenService tokenService,
+    public Javalin createApp(EntityManagerFactory emf, TokenService tokenService,
                              Clock clock, boolean deployed, GoogleLogin.Verifier googleVerifier) {
         QuestionDAO questionDAO = new QuestionDAO(emf);
         UserDAO userDAO = new UserDAO(emf);
@@ -96,21 +90,8 @@ public class ApplicationConfig {
         QuizController quizController =
                 new QuizController(quizService, categoryDAO, sessions);
 
-        QuestionImportService questionImportService =
-                new QuestionImportService(
-                        questionProvider,
-                        questionDAO,
-                        categoryDAO
-                );
-
-        QuestionController questionController =
-                new QuestionController(
-                        questionDAO,
-                        questionImportService
-                );
-
-        QuestionRoutes questionRoutes =
-                new QuestionRoutes(questionController);
+        var questionRoutes = new QuestionRoutes(new QuestionController(questionDAO));
+        var administration = new QuestionAdminController(sessions, new QuestionAdminService(emf), categoryDAO);
 
         QuizWebSocketController webSocketController =
                 new QuizWebSocketController(quizService);
@@ -136,16 +117,14 @@ public class ApplicationConfig {
                     ctx.status(400).json(Map.of("status", 400, "msg", e.getMessage())));
             config.routes.exception(Exception.class, (e, ctx) -> {
                 e.printStackTrace();
-                ctx.status(500).json(Map.of("status", 500, "msg", "An unexpected server error occurred"));
+                String message = ctx.path().startsWith("/admin/")
+                        ? "Der opstod en uventet serverfejl. Prøv igen senere."
+                        : "An unexpected server error occurred";
+                ctx.status(500).json(Map.of("status", 500, "msg", message));
             });
 
-            config.routes.before("/questions/import", ctx -> {
-                User user = sessions.requireUser(ctx);
-                if (user.getRole() != Role.ADMIN) {
-                    throw new ForbiddenResponse("Administrator access required");
-                }
-            });
-
+            config.routes.beforeMatched("/admin/*", administration::requireAdmin);
+            config.routes.apiBuilder(administration.routes());
             config.routes.apiBuilder(questionRoutes.getRoutes());
             config.routes.apiBuilder(categoryRoutes.getRoutes());
             config.routes.ws("/ws/quiz/{sessionId}", webSocketController::register);

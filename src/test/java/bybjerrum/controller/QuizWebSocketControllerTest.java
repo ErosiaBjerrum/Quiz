@@ -1973,7 +1973,7 @@ class QuizWebSocketControllerTest {
     }
 
     private JsonNode roster(List<String> participants, boolean canStart) {
-        return json.valueToTree(Map.of("participants", participants, "canStart", canStart));
+        return json.valueToTree(Map.of("participants", participants, "canStart", canStart, "avatarIds", Map.of()));
     }
 
     private class QuizSocket implements WebSocket.Listener, AutoCloseable {

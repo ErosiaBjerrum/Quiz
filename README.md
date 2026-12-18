@@ -125,7 +125,7 @@ The backend runs on port `7070` by default for local development. The production
 | POST | `/auth/refresh` | Accepts the refresh cookie. Returns 200 with `{ user, token }` and a rotated cookie, or 401 for an invalid session. |
 | POST | `/auth/logout` | Revokes the session identified by the cookie, clears the cookie and returns 204. |
 | GET | `/auth/me` | Requires an active bearer access token and returns `{ id, email, displayName, createdAt, loginMethod }`. |
-| PATCH | `/auth/me` | Accepts `{ displayName }`. Validates the trimmed name (1–15 Unicode code points) and returns the updated profile with 200. An invalid name returns 400. |
+| PATCH | `/auth/me` | Accepts `displayName`, `avatarId`, or both. Validates the trimmed name (1–15 Unicode code points) and avatar ID (`avatar-01`–`avatar-36`, or `null` to remove it). Omitted fields retain their current values. Returns the updated profile with 200 or 400 for invalid input. |
 | DELETE | `/auth/me` | Permanently deletes the authenticated account and all its refresh sessions in one transaction. Returns 204 and clears the browser's refresh cookie when it belongs to that account. |
 
 Send `X-BornQuiz-Auth: 1` on auth POSTs. Browser calls use `credentials: "include"`. The backend accepts only the configured frontend origin when an Origin header is present. The host-only refresh cookie uses `Path=/auth`, `HttpOnly`, `SameSite=Strict` and a persistent `Max-Age`. The deployed cookies also use `Secure`. Local development uses `http://localhost:5173` and `http://localhost:7070`. Production uses `https://quiz.bybjerrum.dk` with the HTTPS API on the same site. The POST header and exact CORS origin protect cookie endpoints from cross-site requests.

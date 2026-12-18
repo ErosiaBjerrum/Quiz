@@ -70,7 +70,7 @@ public class QuizWebSocketController {
     private final Map<Integer, ReplayLobby> replayLobbies = new ConcurrentHashMap<>();
 
     private record RoomConnection(int sessionId, String participantToken, boolean host) {}
-    private record PendingJoin(int sessionId, String username, Long userId, long issuedAtNanos) {}
+    private record PendingJoin(int sessionId, String username, Long userId, String avatarId, long issuedAtNanos) {}
     public record RoomJoin(int sessionId, String roomCode, String participantToken,
                            int numberOfQuestions, ScoringMode scoringMode) {
         public RoomJoin(QuizSession session, String participantToken) {
@@ -146,9 +146,13 @@ public class QuizWebSocketController {
     }
 
     public RoomJoin prepareRoomJoin(String roomCode, String username, Long userId) {
+        return prepareRoomJoin(roomCode, username, userId, null);
+    }
+
+    public RoomJoin prepareRoomJoin(String roomCode, String username, Long userId, String avatarId) {
         QuizSession session = quizService.requireJoinableRoom(roomCode, username, userId);
         String participantToken = UUID.randomUUID().toString();
-        pendingJoins.put(participantToken, new PendingJoin(session.getId(), username, userId, nanoClock.getAsLong()));
+        pendingJoins.put(participantToken, new PendingJoin(session.getId(), username, userId, avatarId, nanoClock.getAsLong()));
         timer.schedule(() -> pendingJoins.remove(participantToken), JOIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         return new RoomJoin(session, participantToken);
     }
@@ -270,7 +274,7 @@ public class QuizWebSocketController {
                     ctx.closeSession(1008, "Room access denied");
                     return;
                 }
-                player = quizService.joinMultiplayerRoom(sessionId, pending.username(), participantToken, pending.userId());
+                player = quizService.joinMultiplayerRoom(sessionId, pending.username(), participantToken, pending.userId(), pending.avatarId());
             } else {
                 player = quizService.requireRoomParticipant(sessionId, participantToken);
                 if (player.getQuizSession().getPhase() != QuizPhase.LOBBY) {

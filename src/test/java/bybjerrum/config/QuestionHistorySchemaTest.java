@@ -86,6 +86,7 @@ class QuestionHistorySchemaTest {
             execute(connection, Files.readString(Path.of("docs/add-question-administration.sql")));
             execute(connection, Files.readString(Path.of("docs/add-question-order.sql")));
             execute(connection, Files.readString(Path.of("docs/add-multiplayer-replay.sql")));
+            execute(connection, readResource("/db/migration/V9__add_avatars.sql"));
             assertEquals(List.of("0"), query(connection, "SELECT count(*) FROM quizsession WHERE questionorder IS NOT NULL"));
             assertEquals(List.of("2"), query(connection, """
                     SELECT count(*) FROM question WHERE active AND NOT replaced AND original_id IS NULL AND image_id IS NULL
@@ -153,6 +154,7 @@ class QuestionHistorySchemaTest {
             execute(connection, Files.readString(Path.of("docs/add-question-administration.sql")));
             execute(connection, Files.readString(Path.of("docs/add-question-order.sql")));
             execute(connection, Files.readString(Path.of("docs/add-multiplayer-replay.sql")));
+            execute(connection, readResource("/db/migration/V9__add_avatars.sql"));
             assertEquals(List.of("0"), query(connection, "SELECT count(*) FROM quizsession WHERE questionorder IS NOT NULL"));
             try (SessionFactory database = createMapping(url, "validate")) {
                 new QuestionHistoryDAO(database).recordPresentation(new Presentation(2, 1, 1, 2), SEEN_AT);
@@ -320,6 +322,7 @@ class QuestionHistorySchemaTest {
             if (table.equals("contestantquizsession") && !includeAccountLink) row += " - 'user_id'";
             if (table.equals("question")) row += " - 'active' - 'replaced' - 'image_id' - 'original_id'";
             if (table.equals("quizsession")) row += " - 'questionorder' - 'roomseriesid' - 'replayavailable'";
+            if (table.equals("app_users") || table.equals("contestant")) row += " - 'avatarid'";
             snapshot.put(table, query(connection, "SELECT (" + row + ")::text FROM " + table + " t ORDER BY 1"));
         }
         return snapshot;

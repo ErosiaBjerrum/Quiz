@@ -15,6 +15,7 @@ import java.util.List;
 public class StartQuizRequestDTO {
 
     private String username;
+    private String avatarId;
     private int numberOfQuestions;
     private List<Difficulty> difficulties;
     private List<Long> categoryIds;

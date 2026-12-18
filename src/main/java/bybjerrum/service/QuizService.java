@@ -58,6 +58,12 @@ public class QuizService {
     public ContestantQuizSession startQuizWithFilters(String username, int numberOfQuestions,
                                            List<Difficulty> difficulties, List<Category> categories, Long userId,
                                            QuestionOrder questionOrder) {
+        return startQuizWithFilters(username, numberOfQuestions, difficulties, categories, userId, questionOrder, null);
+    }
+
+    public ContestantQuizSession startQuizWithFilters(String username, int numberOfQuestions,
+                                           List<Difficulty> difficulties, List<Category> categories, Long userId,
+                                           QuestionOrder questionOrder, String avatarId) {
         QuizSession session = sessionWithSettings(username, numberOfQuestions, difficulties, categories);
         session.setQuestionOrder(questionOrder == null ? QuestionOrder.ASCENDING : questionOrder);
         List<Question> candidates = questionDAO.getQuestionsForFilters(difficulties, categories);
@@ -66,7 +72,7 @@ public class QuizService {
         requireQuestionCount(questions.size(), numberOfQuestions, "Not enough questions available");
         orderQuestions(questions, session.getQuestionOrder());
         session.setQuestions(questions);
-        return quizSessionDAO.createSingleplayer(session, new Contestant(username), userId);
+        return quizSessionDAO.createSingleplayer(session, new Contestant(username, avatarId), userId);
     }
 
     private void orderQuestions(List<Question> questions, QuestionOrder order) {
@@ -277,6 +283,12 @@ public class QuizService {
     public ContestantQuizSession createMultiplayerRoomWithFilters(String username, int numberOfQuestions,
                                                         List<Difficulty> difficulties, List<Category> categories,
                                                         ScoringMode scoringMode, Long userId, QuestionOrder questionOrder) {
+        return createMultiplayerRoomWithFilters(username, numberOfQuestions, difficulties, categories, scoringMode, userId, questionOrder, null);
+    }
+
+    public ContestantQuizSession createMultiplayerRoomWithFilters(String username, int numberOfQuestions,
+                                                        List<Difficulty> difficulties, List<Category> categories,
+                                                        ScoringMode scoringMode, Long userId, QuestionOrder questionOrder, String avatarId) {
         String name = validateMultiplayerName(username);
         QuizSession session = sessionWithSettings(name, numberOfQuestions, difficulties, categories);
         requireQuestionCount(questionDAO.countQuestionsForFilters(difficulties, categories), numberOfQuestions,
@@ -286,7 +298,7 @@ public class QuizService {
         session.setQuestions(new ArrayList<>());
         session.setScoringMode(scoringMode == null ? ScoringMode.CLASSIC : scoringMode);
         session.setQuestionOrder(questionOrder == null ? QuestionOrder.ASCENDING : questionOrder);
-        return quizSessionDAO.createMultiplayerRoom(session, new Contestant(name), userId);
+        return quizSessionDAO.createMultiplayerRoom(session, new Contestant(name, avatarId), userId);
     }
 
     public QuizSession requireJoinableRoom(String roomCode, String username) {
@@ -357,8 +369,12 @@ public class QuizService {
     }
 
     public ContestantQuizSession joinMultiplayerRoom(int sessionId, String username, String participantToken, Long userId) {
+        return joinMultiplayerRoom(sessionId, username, participantToken, userId, null);
+    }
+
+    public ContestantQuizSession joinMultiplayerRoom(int sessionId, String username, String participantToken, Long userId, String avatarId) {
         String name = validateMultiplayerName(username);
-        return contestantQuizSessionDAO.admitToRoom(sessionId, participantToken, userId,
+        return contestantQuizSessionDAO.admitToRoom(sessionId, participantToken, userId, avatarId,
                 (session, participants) -> availableRoomName(session, name, userId, participants));
     }
 
@@ -368,10 +384,11 @@ public class QuizService {
                 .map(player -> player.getContestant().getUsername()).toList();
     }
 
-    public record LobbyStatus(List<String> participants, boolean canStart) {}
+    public record LobbyStatus(List<String> participants, boolean canStart, Map<String, String> avatarIds) {}
 
     public record ReplayLobbyStatus(List<String> participants, List<String> pendingNames, boolean canStart,
-                                    boolean configuring, int numberOfQuestions, ScoringMode scoringMode) {}
+                                    boolean configuring, int numberOfQuestions, ScoringMode scoringMode,
+                                    Map<String, String> avatarIds) {}
 
     public ReplayLobbyStatus getReplayLobbyStatus(int sessionId, Set<String> connectedTokens,
                                                   Set<String> pendingTokens, boolean configuring) {
@@ -383,7 +400,7 @@ public class QuizService {
                 .anyMatch(player -> player.getContestant().getId() == session.getHostContestantId());
         return new ReplayLobbyStatus(players.stream().map(player -> player.getContestant().getUsername()).toList(),
                 pendingNames, !configuring && hostConnected && players.size() - pendingNames.size() >= MIN_PLAYERS,
-                configuring, session.getNumberOfQuestions(), session.getScoringMode());
+                configuring, session.getNumberOfQuestions(), session.getScoringMode(), playerAvatars(players));
     }
 
     public QuizSessionDAO.ReplayRoom replayRoom(int sessionId, String hostToken, Set<String> connectedTokens) {
@@ -454,7 +471,16 @@ public class QuizService {
         boolean hostConnected = players.stream()
                 .anyMatch(player -> player.getContestant().getId() == session.getHostContestantId());
         return new LobbyStatus(players.stream().map(player -> player.getContestant().getUsername()).toList(),
-                hostConnected && canStartMultiplayerQuiz(session, connectedTokens));
+                hostConnected && canStartMultiplayerQuiz(session, connectedTokens), playerAvatars(players));
+    }
+
+    private Map<String, String> playerAvatars(List<ContestantQuizSession> players) {
+        Map<String, String> avatars = new LinkedHashMap<>();
+        for (var player : players) {
+            var contestant = player.getContestant();
+            if (contestant.getAvatarId() != null) avatars.put(contestant.getUsername(), contestant.getAvatarId());
+        }
+        return avatars;
     }
 
     private List<ContestantQuizSession> connectedPlayers(QuizSession session, Set<String> connectedTokens) {
@@ -681,7 +707,11 @@ public class QuizService {
                 session.getCurrentQuestionIndex() + 1, session.getNumberOfQuestions(), correctTokens, playerAnswers);
     }
 
-    public record Standing(String name, int score, int rank) {}
+    public record Standing(String name, int score, int rank, String avatarId) {
+        public Standing(String name, int score, int rank) {
+            this(name, score, rank, null);
+        }
+    }
 
     public List<Standing> getMultiplayerStandings(int sessionId) {
         var players = contestantQuizSessionDAO.getAllBySessionId(sessionId).stream()
@@ -694,7 +724,7 @@ public class QuizService {
         for (var player : players) {
             int score = player.getScore();
             if (score != previousScore) rank++;
-            standings.add(new Standing(player.getContestant().getUsername(), score, rank));
+            standings.add(new Standing(player.getContestant().getUsername(), score, rank, player.getContestant().getAvatarId()));
             previousScore = score;
         }
         return standings;

@@ -24,6 +24,9 @@ public class User {
     @Column(nullable = false)
     private String displayName;
 
+    @Column(length = 9)
+    private String avatarId;
+
     @Column(nullable = false)
     private Instant createdAt = Instant.now();
 
@@ -57,6 +60,10 @@ public class User {
 
     public void changeDisplayName(String displayName) {
         this.displayName = displayName;
+    }
+
+    public void changeAvatar(String avatarId) {
+        this.avatarId = avatarId;
     }
 
 }

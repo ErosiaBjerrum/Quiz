@@ -9,6 +9,7 @@ import bybjerrum.entity.Category;
 import bybjerrum.entity.Difficulty;
 import bybjerrum.entity.QuizSession;
 import bybjerrum.security.AuthSessions;
+import bybjerrum.utils.AvatarIds;
 import io.javalin.http.BadRequestResponse;
 
 import java.util.List;
@@ -28,7 +29,7 @@ public class QuizController {
     private final CategoryDAO categoryDAO;
     private final AuthSessions sessions;
 
-    private record JoinRequest(String roomCode, String username) {}
+    private record JoinRequest(String roomCode, String username, String avatarId) {}
 
     public void startQuiz(Context ctx) {
         ContestantQuizSession participant = createSession(ctx, false);
@@ -55,8 +56,9 @@ public class QuizController {
         JoinRequest request = readSetupRequest(ctx, JoinRequest.class);
         var user = ctx.header("Authorization") == null ? null : sessions.requireUser(ctx);
         String name = user == null ? request.username() : user.getDisplayName();
+        String avatarId = user == null ? AvatarIds.validate(request.avatarId()) : user.getAvatarId();
         QuizWebSocketController.RoomJoin join = webSocketController.prepareRoomJoin(request.roomCode(), name,
-                user == null ? null : user.getId());
+                user == null ? null : user.getId(), avatarId);
         ctx.header("Cache-Control", "no-store").status(200).json(join);
     }
 
@@ -119,6 +121,7 @@ public class QuizController {
         StartQuizRequestDTO request = readSetupRequest(ctx, StartQuizRequestDTO.class);
         var user = ctx.header("Authorization") == null ? null : sessions.requireUser(ctx);
         String username = user == null ? request.getUsername() : user.getDisplayName();
+        String avatarId = user == null ? AvatarIds.validate(request.getAvatarId()) : user.getAvatarId();
         Long userId = user == null ? null : user.getId();
         int count = request.getNumberOfQuestions();
         if (request.getDifficulties() == null && request.getCategoryIds() == null) {
@@ -132,8 +135,8 @@ public class QuizController {
         }
 
         return multiplayer
-                ? quizService.createMultiplayerRoomWithFilters(username, count, difficulties, categories, request.getScoringMode(), userId, request.getQuestionOrder())
-                : quizService.startQuizWithFilters(username, count, difficulties, categories, userId, request.getQuestionOrder());
+                ? quizService.createMultiplayerRoomWithFilters(username, count, difficulties, categories, request.getScoringMode(), userId, request.getQuestionOrder(), avatarId)
+                : quizService.startQuizWithFilters(username, count, difficulties, categories, userId, request.getQuestionOrder(), avatarId);
     }
 
     private <T> T readSetupRequest(Context ctx, Class<T> type) {

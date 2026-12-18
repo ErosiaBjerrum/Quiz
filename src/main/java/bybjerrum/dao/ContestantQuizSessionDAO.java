@@ -36,13 +36,13 @@ public class ContestantQuizSessionDAO {
         return user;
     }
 
-    public ContestantQuizSession admitToRoom(int sessionId, String token, Long userId,
+    public ContestantQuizSession admitToRoom(int sessionId, String token, Long userId, String avatarId,
             BiFunction<QuizSession, List<ContestantQuizSession>, String> determineName) {
         return emf.unwrap(SessionFactory.class).fromTransaction(em -> {
             User user = lockAccountForParticipation(em, userId);
             QuizSession session = QuizSessionDAO.lockRoom(em, sessionId);
             String name = determineName.apply(session, getAllBySessionId(em, sessionId));
-            Contestant contestant = new Contestant(name);
+            Contestant contestant = new Contestant(name, avatarId);
             em.persist(contestant);
             var participation = new ContestantQuizSession(contestant, session);
             participation.setParticipantToken(token);

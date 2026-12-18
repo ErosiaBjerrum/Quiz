@@ -21,11 +21,23 @@ public class UserDAO {
     private final EntityManagerFactory emf;
 
     public User createUser(String email, String displayName, String password) {
-        return save(new User(email, displayName, password));
+        return createUser(email, displayName, password, null);
+    }
+
+    public User createUser(String email, String displayName, String password, String avatarId) {
+        User user = new User(email, displayName, password);
+        user.changeAvatar(avatarId);
+        return save(user);
     }
 
     public User createGoogleUser(String email, String displayName, String subject) {
-        return save(User.fromGoogle(email, displayName, subject));
+        return createGoogleUser(email, displayName, subject, null);
+    }
+
+    public User createGoogleUser(String email, String displayName, String subject, String avatarId) {
+        User user = User.fromGoogle(email, displayName, subject);
+        user.changeAvatar(avatarId);
+        return save(user);
     }
 
     private User save(User user) {
@@ -61,10 +73,13 @@ public class UserDAO {
         }
     }
 
-    public User updateDisplayName(Long userId, String displayName) {
+    public User updateProfile(Long userId, String displayName, String avatarId, boolean updateAvatar) {
         return emf.unwrap(SessionFactory.class).fromTransaction(db -> {
             User user = db.find(User.class, userId, LockModeType.PESSIMISTIC_WRITE);
-            if (user != null) user.changeDisplayName(displayName);
+            if (user != null) {
+                if (displayName != null) user.changeDisplayName(displayName);
+                if (updateAvatar) user.changeAvatar(avatarId);
+            }
             return user;
         });
     }
@@ -99,7 +114,10 @@ public class UserDAO {
                                 .addAll(players));
             }
             // A contestant can belong to several quizzes in a reused room.
-            nameConflicts.forEach((contestant, players) -> contestant.setUsername(anonymousName(players)));
+            nameConflicts.forEach((contestant, players) -> {
+                contestant.setUsername(anonymousName(players));
+                contestant.setAvatarId(null);
+            });
             db.createMutationQuery("update ContestantQuizSession p set p.user = null where p.user.id = :userId")
                     .setParameter("userId", userId)
                     .executeUpdate();

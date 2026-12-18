@@ -64,6 +64,52 @@ class SecurityControllerTest {
     }
 
     @Test
+    void avatarIsOptionalAndFollowsAccountProfileAndSessionRestoration() {
+        var existing = register(EMAIL, "Peter", PASSWORD, PASSWORD);
+        existing.then().statusCode(201);
+        assertNull(existing.path("user.avatarId"));
+        String token = existing.path("token");
+        authenticated(token).body(Map.of("displayName", "Peter", "avatarId", "avatar-36"))
+                .patch("/auth/me").then().statusCode(200).body("avatarId", equalTo("avatar-36"));
+        authenticated(token).body(Map.of("displayName", "Nyt navn"))
+                .patch("/auth/me").then().statusCode(200).body("avatarId", equalTo("avatar-36"));
+        authenticated(token).body(Map.of("displayName", "Nyt navn", "avatarId", "avatar-37"))
+                .patch("/auth/me").then().statusCode(400);
+        account(token).then().statusCode(200).body("avatarId", equalTo("avatar-36"));
+        var restored = refresh(existing.cookie(COOKIE));
+        restored.then().statusCode(200).body("user.avatarId", equalTo("avatar-36"));
+        var removed = authenticated(restored.path("token")).body("{\"displayName\":\"Nyt navn\",\"avatarId\":null}")
+                .patch("/auth/me");
+        removed.then().statusCode(200);
+        assertNull(removed.path("avatarId"));
+
+        var credentials = new java.util.HashMap<>(Map.of("email", "avatar@example.test", "displayName", "Avatar",
+                "password", PASSWORD, "passwordConfirmation", PASSWORD));
+        credentials.put("avatarId", "avatar-00");
+        auth().body(credentials).post("/auth/register").then().statusCode(400);
+        credentials.put("avatarId", "avatar-01");
+        auth().body(credentials).post("/auth/register").then().statusCode(201).body("user.avatarId", equalTo("avatar-01"));
+        login("avatar@example.test", PASSWORD).then().statusCode(200).body("user.avatarId", equalTo("avatar-01"));
+    }
+
+    @Test
+    void simultaneousProfilePatchesPreserveBothFields() {
+        var registered = register(EMAIL, "Peter", PASSWORD, PASSWORD);
+        String token = registered.path("token");
+        var avatar = java.util.concurrent.CompletableFuture.runAsync(() ->
+                authenticated(token).body(Map.of("avatarId", "avatar-14")).patch("/auth/me").then().statusCode(200));
+        var name = java.util.concurrent.CompletableFuture.runAsync(() ->
+                authenticated(token).body(Map.of("displayName", "Nyt navn")).patch("/auth/me").then().statusCode(200));
+        java.util.concurrent.CompletableFuture.allOf(avatar, name).join();
+        account(token).then().statusCode(200).body("displayName", equalTo("Nyt navn")).body("avatarId", equalTo("avatar-14"));
+        authenticated(token).body("{\"avatarId\":null}").patch("/auth/me").then().statusCode(200)
+                .body("displayName", equalTo("Nyt navn"));
+        assertNull(account(token).path("avatarId"));
+        authenticated(token).body("{\"displayName\":null}").patch("/auth/me").then().statusCode(400);
+        authenticated(token).body("{}").patch("/auth/me").then().statusCode(400);
+    }
+
+    @Test
     void registrationNormalizesCredentialsAndStartsSession() {
         var registered = register("  PETER@example.test  ", "  Peter Æble  ", PASSWORD, PASSWORD);
         registered.then().statusCode(201)
@@ -248,9 +294,15 @@ class SecurityControllerTest {
                 .body(Map.of("registrationId", registrationId, "displayName", "  Æble Ø ",
                         "email", "intruder@example.test", "subject", "wrong", "role", "ADMIN"))
                 .post("/auth/google/register").then().statusCode(400);
-        var registered = googleRegister(first, registrationId, "  Æble Ø ");
+        auth().cookie(GOOGLE_COOKIE, first.browser())
+                .body(Map.of("registrationId", registrationId, "displayName", "Æble Ø", "avatarId", "avatar-99"))
+                .post("/auth/google/register").then().statusCode(400);
+        var registered = auth().cookie(GOOGLE_COOKIE, first.browser())
+                .body(Map.of("registrationId", registrationId, "displayName", "  Æble Ø ", "avatarId", "avatar-02"))
+                .post("/auth/google/register");
         registered.then().statusCode(201).body("user.email", equalTo(EMAIL))
-                .body("user.displayName", equalTo("Æble Ø")).body("user.loginMethod", equalTo("google"));
+                .body("user.displayName", equalTo("Æble Ø")).body("user.loginMethod", equalTo("google"))
+                .body("user.avatarId", equalTo("avatar-02"));
         String token = registered.path("token");
         authenticated(token).post("/admin/questions/import").then().statusCode(403);
         login(EMAIL, PASSWORD).then().statusCode(401);
@@ -259,7 +311,7 @@ class SecurityControllerTest {
         authenticated(token).body(Map.of("displayName", "Ny Æble")).patch("/auth/me")
                 .then().statusCode(200).body("displayName", equalTo("Ny Æble"));
         var renewed = refresh(registered.cookie(COOKIE));
-        renewed.then().statusCode(200).body("user.displayName", equalTo("Ny Æble"));
+        renewed.then().statusCode(200).body("user.displayName", equalTo("Ny Æble")).body("user.avatarId", equalTo("avatar-02"));
         auth().cookie(COOKIE, renewed.cookie(COOKIE)).post("/auth/logout").then().statusCode(204);
         account(renewed.path("token")).then().statusCode(401);
 

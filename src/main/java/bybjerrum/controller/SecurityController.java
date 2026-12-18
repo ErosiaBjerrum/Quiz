@@ -7,6 +7,8 @@ import bybjerrum.entity.User;
 import bybjerrum.security.AuthSessions;
 import bybjerrum.security.GoogleLogin;
 import bybjerrum.security.LoginAttempts;
+import bybjerrum.utils.AvatarIds;
+import com.fasterxml.jackson.databind.JsonNode;
 import io.javalin.http.BadRequestResponse;
 import io.javalin.http.Context;
 import io.javalin.http.ForbiddenResponse;
@@ -19,6 +21,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
@@ -61,6 +64,7 @@ public class SecurityController {
         if (!validEmail(email)) throw new BadRequestResponse("Indtast en gyldig e-mailadresse.");
 
         String name = validateDisplayName(request.getDisplayName());
+        String avatarId = AvatarIds.validate(request.getAvatarId());
         String password = request.getPassword();
         if (password == null || password.codePointCount(0, password.length()) < 8) {
             throw new BadRequestResponse("Adgangskoden skal have mindst 8 tegn.");
@@ -72,7 +76,7 @@ public class SecurityController {
 
         User user;
         try {
-            user = users.createUser(email, name, password);
+            user = users.createUser(email, name, password, avatarId);
         } catch (RuntimeException e) {
             for (Throwable cause = e; cause != null; cause = cause.getCause()) {
                 if (cause instanceof ConstraintViolationException violation
@@ -135,10 +139,11 @@ public class SecurityController {
         requireAuthRequest(ctx);
         GoogleRegistration request = readBody(ctx, GoogleRegistration.class);
         String name = validateDisplayName(request.displayName());
+        String avatarId = AvatarIds.validate(request.avatarId());
         var identity = google.finishRegistration(ctx.cookie(GOOGLE_COOKIE), request.registrationId());
         User user;
         try {
-            user = users.createGoogleUser(identity.email(), name, identity.subject());
+            user = users.createGoogleUser(identity.email(), name, identity.subject(), avatarId);
         } catch (ConstraintViolationException e) {
             if (users.findByGoogleSubject(identity.subject()) != null) {
                 throw new HttpResponseException(409, "Google-kontoen er allerede oprettet. Log ind med Google igen.", Map.of());
@@ -150,7 +155,7 @@ public class SecurityController {
     }
 
     private record GoogleCredential(String credential) {}
-    private record GoogleRegistration(String registrationId, String displayName) {}
+    private record GoogleRegistration(String registrationId, String displayName, String avatarId) {}
 
     private static HttpResponseException emailConflict() {
         return new HttpResponseException(409, "E-mailadressen bruges allerede. Log ind med din oprindelige loginmetode.", Map.of());
@@ -175,8 +180,16 @@ public class SecurityController {
     public void updateDisplayName(Context ctx) {
         requireAuthRequest(ctx);
         User user = sessions.requireUser(ctx);
-        DisplayNameRequest request = readBody(ctx, DisplayNameRequest.class);
-        User updated = users.updateDisplayName(user.getId(), validateDisplayName(request.displayName()));
+        JsonNode request = readBody(ctx, JsonNode.class);
+        JsonNode avatar = request.get("avatarId");
+        JsonNode name = request.get("displayName");
+        if (name == null && avatar == null) throw new BadRequestResponse("Ingen profilændringer angivet.");
+        if (avatar != null && !avatar.isNull() && !avatar.isTextual()) {
+            throw new BadRequestResponse("Vælg en gyldig avatar.");
+        }
+        String avatarId = AvatarIds.validate(avatar == null || avatar.isNull() ? null : avatar.asText());
+        User updated = users.updateProfile(user.getId(), name == null ? null : validateDisplayName(name.textValue()),
+                avatarId, avatar != null);
         if (updated == null) throw new UnauthorizedResponse("Din loginsession er udløbet. Log ind igen.");
         ctx.json(account(updated));
     }
@@ -189,8 +202,6 @@ public class SecurityController {
         if (clearCookie) setCookie(ctx, "", 0);
         ctx.status(204);
     }
-
-    private record DisplayNameRequest(String displayName) {}
 
     private void startSession(Context ctx, User user, int status) {
         AuthSessions.Login login = sessions.start(user);
@@ -205,10 +216,12 @@ public class SecurityController {
     }
 
     private static Map<String, Object> account(User user) {
-        return Map.of("id", user.getId(), "email", user.getEmail(), "displayName", user.getDisplayName(),
+        Map<String, Object> account = new LinkedHashMap<>(Map.of("id", user.getId(), "email", user.getEmail(), "displayName", user.getDisplayName(),
                 "createdAt", user.getCreatedAt().toString(),
                 "loginMethod", user.getGoogleSubject() == null ? "email" : "google",
-                "role", user.getRole());
+                "role", user.getRole()));
+        account.put("avatarId", user.getAvatarId());
+        return account;
     }
 
     private void setCookie(Context ctx, String token, long maxAge) {

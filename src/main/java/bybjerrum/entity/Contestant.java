@@ -17,7 +17,15 @@ public class Contestant {
 
     private String username;
 
+    @Column(length = 9)
+    private String avatarId;
+
     public Contestant(String username) {
+        this(username, null);
+    }
+
+    public Contestant(String username, String avatarId) {
         this.username = username;
+        this.avatarId = avatarId;
     }
 }

@@ -2,16 +2,21 @@ package bybjerrum.service;
 
 import bybjerrum.dto.QuizAnswerResponseDTO;
 import bybjerrum.dto.QuizRoundDTO;
+import bybjerrum.dto.StartQuizRequestDTO;
 import bybjerrum.entity.*;
 import bybjerrum.mapper.AnswerOptions;
 import bybjerrum.mapper.QuestionMapper;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import jakarta.persistence.EntityManager;
 
 import bybjerrum.dao.ContestantQuizSessionDAO;
 import bybjerrum.dao.QuestionDAO;
@@ -47,13 +52,28 @@ public class QuizService {
 
     public ContestantQuizSession startQuizWithFilters(String username, int numberOfQuestions,
                                            List<Difficulty> difficulties, List<Category> categories, Long userId) {
+        return startQuizWithFilters(username, numberOfQuestions, difficulties, categories, userId, null);
+    }
+
+    public ContestantQuizSession startQuizWithFilters(String username, int numberOfQuestions,
+                                           List<Difficulty> difficulties, List<Category> categories, Long userId,
+                                           QuestionOrder questionOrder) {
         QuizSession session = sessionWithSettings(username, numberOfQuestions, difficulties, categories);
+        session.setQuestionOrder(questionOrder == null ? QuestionOrder.ASCENDING : questionOrder);
         List<Question> candidates = questionDAO.getQuestionsForFilters(difficulties, categories);
         List<Question> questions = questionSelection.select(candidates, numberOfQuestions,
                 userId == null ? List.of() : List.of(userId));
         requireQuestionCount(questions.size(), numberOfQuestions, "Not enough questions available");
+        orderQuestions(questions, session.getQuestionOrder());
         session.setQuestions(questions);
         return quizSessionDAO.createSingleplayer(session, new Contestant(username), userId);
+    }
+
+    private void orderQuestions(List<Question> questions, QuestionOrder order) {
+        // Selection already shuffles the questions. Stable sorting preserves random order within each difficulty.
+        if (order == QuestionOrder.ASCENDING) {
+            questions.sort(Comparator.comparingInt(question -> question.getDifficulty().getBasePoints()));
+        }
     }
 
     private QuizSession sessionWithSettings(String username, int numberOfQuestions,
@@ -251,6 +271,12 @@ public class QuizService {
     public ContestantQuizSession createMultiplayerRoomWithFilters(String username, int numberOfQuestions,
                                                         List<Difficulty> difficulties, List<Category> categories,
                                                         ScoringMode scoringMode, Long userId) {
+        return createMultiplayerRoomWithFilters(username, numberOfQuestions, difficulties, categories, scoringMode, userId, null);
+    }
+
+    public ContestantQuizSession createMultiplayerRoomWithFilters(String username, int numberOfQuestions,
+                                                        List<Difficulty> difficulties, List<Category> categories,
+                                                        ScoringMode scoringMode, Long userId, QuestionOrder questionOrder) {
         String name = validateMultiplayerName(username);
         QuizSession session = sessionWithSettings(name, numberOfQuestions, difficulties, categories);
         requireQuestionCount(questionDAO.countQuestionsForFilters(difficulties, categories), numberOfQuestions,
@@ -259,6 +285,7 @@ public class QuizService {
         session.getCategoryFilters().addAll(categories);
         session.setQuestions(new ArrayList<>());
         session.setScoringMode(scoringMode == null ? ScoringMode.CLASSIC : scoringMode);
+        session.setQuestionOrder(questionOrder == null ? QuestionOrder.ASCENDING : questionOrder);
         return quizSessionDAO.createMultiplayerRoom(session, new Contestant(name), userId);
     }
 
@@ -343,6 +370,84 @@ public class QuizService {
 
     public record LobbyStatus(List<String> participants, boolean canStart) {}
 
+    public record ReplayLobbyStatus(List<String> participants, List<String> pendingNames, boolean canStart,
+                                    boolean configuring, int numberOfQuestions, ScoringMode scoringMode) {}
+
+    public ReplayLobbyStatus getReplayLobbyStatus(int sessionId, Set<String> connectedTokens,
+                                                  Set<String> pendingTokens, boolean configuring) {
+        QuizSession session = getMultiplayerRoom(sessionId);
+        var players = connectedPlayers(session, connectedTokens);
+        var pendingNames = players.stream().filter(player -> pendingTokens.contains(player.getParticipantToken()))
+                .map(player -> player.getContestant().getUsername()).toList();
+        boolean hostConnected = players.stream()
+                .anyMatch(player -> player.getContestant().getId() == session.getHostContestantId());
+        return new ReplayLobbyStatus(players.stream().map(player -> player.getContestant().getUsername()).toList(),
+                pendingNames, !configuring && hostConnected && players.size() - pendingNames.size() >= MIN_PLAYERS,
+                configuring, session.getNumberOfQuestions(), session.getScoringMode());
+    }
+
+    public QuizSessionDAO.ReplayRoom replayRoom(int sessionId, String hostToken, Set<String> connectedTokens) {
+        return quizSessionDAO.replayRoom(sessionId, hostToken, connectedTokens);
+    }
+
+    public record ReplayPreview(int newQuestions, int totalQuestions, boolean enoughQuestions) {}
+
+    private record ReplayFilters(List<Difficulty> difficulties, List<Category> categories) {}
+
+    private ReplayFilters replayFilters(EntityManager em, StartQuizRequestDTO request) {
+        validateSettings("Vært", request.getNumberOfQuestions());
+        if (request.getDifficulties() == null || request.getDifficulties().isEmpty()
+                || request.getDifficulties().stream().anyMatch(Objects::isNull) || request.getCategoryIds() == null
+                || request.getCategoryIds().isEmpty() || request.getCategoryIds().stream().anyMatch(Objects::isNull)) {
+            throw new BadRequestResponse("Vælg mindst én sværhedsgrad og kategori.");
+        }
+        var difficulties = request.getDifficulties().stream().distinct().toList();
+        var categories = request.getCategoryIds().stream().distinct().map(id -> em.find(Category.class, id)).toList();
+        if (categories.stream().anyMatch(Objects::isNull)) throw new BadRequestResponse("Ugyldig kategori.");
+        return new ReplayFilters(difficulties, categories);
+    }
+
+    public ReplayPreview previewReplay(int sessionId, String token, StartQuizRequestDTO request) {
+        return quizSessionDAO.withLockedRoomParticipants(sessionId, (em, room, players) -> {
+            requireReplayConfiguration(room, findParticipant(players, token));
+            var filters = replayFilters(em, request);
+            var candidates = questionDAO.getQuestionsForFilters(em, filters.difficulties(), filters.categories());
+            var history = new RoomQuestionHistory(quizSessionDAO.previouslyPresentedQuestionIds(em, room));
+            int amount = request.getNumberOfQuestions();
+            return new ReplayPreview(Math.min(amount, history.unseen(candidates).size()), amount, candidates.size() >= amount);
+        });
+    }
+
+    public void configureReplay(int sessionId, String token, StartQuizRequestDTO request) {
+        quizSessionDAO.withLockedRoomParticipants(sessionId, (em, room, players) -> {
+            requireReplayConfiguration(room, findParticipant(players, token));
+            var filters = replayFilters(em, request);
+            int amount = request.getNumberOfQuestions();
+            requireQuestionCount(questionDAO.getQuestionsForFilters(em, filters.difficulties(), filters.categories()).size(),
+                    amount, "Der er ikke nok spørgsmål til dine valg. Prøv færre spørgsmål eller et bredere filter.");
+            room.setNumberOfQuestions(amount);
+            room.getDifficultyFilters().clear();
+            room.getDifficultyFilters().addAll(filters.difficulties());
+            room.getCategoryFilters().clear();
+            room.getCategoryFilters().addAll(filters.categories());
+            room.setDifficulty(filters.difficulties().size() == 1 ? filters.difficulties().getFirst() : null);
+            room.setCategory(filters.categories().size() == 1 ? filters.categories().getFirst() : null);
+            room.setScoringMode(request.getScoringMode() == null ? ScoringMode.CLASSIC : request.getScoringMode());
+            room.setQuestionOrder(request.getQuestionOrder() == null ? QuestionOrder.ASCENDING : request.getQuestionOrder());
+            return null;
+        });
+    }
+
+    private void requireReplayConfiguration(QuizSession room, ContestantQuizSession participant) {
+        requireMultiplayerRoom(room);
+        if (participant.getContestant().getId() != room.getHostContestantId()) {
+            throw new ForbiddenResponse("Kun værten kan konfigurere quizzen.");
+        }
+        if (room.getRoomSeriesId() == null || room.getPhase() != QuizPhase.LOBBY || room.getNumberOfQuestions() != 0) {
+            throw new BadRequestResponse("Quizzen kan ikke konfigureres.");
+        }
+    }
+
     public LobbyStatus getLobbyStatus(int sessionId, Set<String> connectedTokens) {
         QuizSession session = getMultiplayerRoom(sessionId);
         var players = connectedPlayers(session, connectedTokens);
@@ -382,6 +487,7 @@ public class QuizService {
                     && player.getContestant().getId() == session.getHostContestantId());
             if (!isHost) throw new ForbiddenResponse("Kun værten kan starte quizzen.");
             if (session.getPhase() != QuizPhase.LOBBY) throw new BadRequestResponse("Quizzen er allerede startet.");
+            if (session.getNumberOfQuestions() == 0) throw new BadRequestResponse("Værten gør en ny quiz klar.");
             if (players.size() < MIN_PLAYERS) throw new BadRequestResponse("Der skal være mindst 2 spillere for at starte.");
 
             var userIds = players.stream()
@@ -393,7 +499,18 @@ public class QuizService {
                     : session.getQuestions();
             int amount = session.getNumberOfQuestions();
             requireQuestionCount(candidates.size(), amount, "Der er ikke længere nok spørgsmål til de valgte filtre.");
-            return questionSelection.select(candidates, amount, userIds, em);
+            var history = new RoomQuestionHistory(quizSessionDAO.previouslyPresentedQuestionIds(em, session));
+            List<Question> fresh = history.unseen(candidates);
+            List<Question> questions;
+            if (fresh.size() >= amount) {
+                questions = questionSelection.select(fresh, amount, userIds, em);
+            } else {
+                questions = new ArrayList<>(fresh);
+                questions.addAll(history.repetitions(candidates, amount - fresh.size()));
+                Collections.shuffle(questions);
+            }
+            orderQuestions(questions, session.getQuestionOrder());
+            return questions;
         });
     }
 
@@ -423,6 +540,9 @@ public class QuizService {
         QuizSession session = getMultiplayerRoom(sessionId);
 
         if (session.getPhase() == QuizPhase.FINISHED) {
+            if (participant.getContestant().getId() == session.getHostContestantId()) {
+                quizSessionDAO.releaseReplayRoom(sessionId);
+            }
             return LeaveOutcome.ALREADY_FINISHED;
         }
         if (participant.getContestant().getId() == session.getHostContestantId()) {
@@ -448,6 +568,7 @@ public class QuizService {
 
     public enum AnswerRejection {
         INVALID_ANSWER_ID("Invalid answer ID"),
+        QUESTION_NOT_STARTED("Question is not open for answers yet"),
         QUESTION_DEADLINE_PASSED("Question deadline has passed"),
         QUESTION_NOT_ACTIVE("Question is not active"),
         ALREADY_ANSWERED("Already answered");
@@ -510,7 +631,9 @@ public class QuizService {
 
     // Calculates scores when a question ends instead of
     // when a player submits their answer.
-    public record RoundFeedback(long correctAnswerId, int current, int total, Set<String> correctTokens) {}
+    public record PlayerAnswer(String name, Long answerId) {}
+    public record RoundFeedback(long correctAnswerId, int current, int total, Set<String> correctTokens,
+                                Map<String, PlayerAnswer> playerAnswers) {}
 
     public RoundFeedback finishMultiplayerQuestion(int sessionId) {
         return quizSessionDAO.withLockedRoomParticipants(sessionId, this::scoreMultiplayerQuestion);
@@ -533,9 +656,16 @@ public class QuizService {
                 .get(session.getCurrentQuestionIndex());
 
         Set<String> correctTokens = new HashSet<>();
+        Map<String, PlayerAnswer> playerAnswers = new LinkedHashMap<>();
+        var options = AnswerOptions.forRound(session.getId(), session.getCurrentQuestionIndex(), question);
         for (ContestantQuizSession participant : participants) {
 
             Long answerId = participant.getSelectedAnswerId();
+            Long optionId = answerId == null ? null : options.entrySet().stream()
+                    .filter(option -> option.getValue().getId().equals(answerId))
+                    .map(Map.Entry::getKey).findFirst().orElseThrow();
+            playerAnswers.put(participant.getParticipantToken(),
+                    new PlayerAnswer(participant.getContestant().getUsername(), optionId));
 
             if (answerId != null && isCorrectAnswer(question, answerId)) {
                 correctTokens.add(participant.getParticipantToken());
@@ -547,9 +677,8 @@ public class QuizService {
         }
 
         session.setPhase(QuizPhase.RESULT);
-        var options = AnswerOptions.forRound(session.getId(), session.getCurrentQuestionIndex(), question);
         return new RoundFeedback(AnswerOptions.idFor(options, findCorrectAnswer(question)),
-                session.getCurrentQuestionIndex() + 1, session.getNumberOfQuestions(), correctTokens);
+                session.getCurrentQuestionIndex() + 1, session.getNumberOfQuestions(), correctTokens, playerAnswers);
     }
 
     public record Standing(String name, int score, int rank) {}
@@ -600,6 +729,7 @@ public class QuizService {
 
         if (session.getCurrentQuestionIndex() >= session.getQuestions().size()) {
             markFinished(session);
+            session.setReplayAvailable(true);
             return null;
         }
 

@@ -57,6 +57,40 @@ class QuizServiceTest {
     }
 
     @Test
+    void replayPreservesAccountLinkAndAnonymizesSharedContestantAcrossAllResults() {
+        var users = new UserDAO(HibernateConfig.getEntityManagerFactoryForTest());
+        var user = users.createUser("replay@example.test", "Vært", "test-password");
+        var host = quizService.createMultiplayerRoomWithFilters("Vært", 5, List.of(Difficulty.EASY),
+                List.of(), ScoringMode.CLASSIC, user.getId());
+        int id = host.getQuizSession().getId();
+        var guest = quizService.joinMultiplayerRoom(id, "Anonym 1", UUID.randomUUID().toString());
+        host.setScore(8);
+        participationDAO.update(host);
+        HibernateConfig.getEntityManagerFactoryForTest().unwrap(SessionFactory.class).inTransaction(em -> {
+            var completed = em.find(QuizSession.class, id);
+            completed.setPhase(QuizPhase.FINISHED);
+            completed.setFinished(true);
+            completed.setReplayAvailable(true);
+        });
+
+        var replay = quizService.replayRoom(id, host.getParticipantToken(),
+                Set.of(host.getParticipantToken(), guest.getParticipantToken()));
+        String newToken = replay.players().get(host.getParticipantToken()).participantToken();
+        assertEquals(user.getId(), replay.players().get(host.getParticipantToken()).userId());
+        assertEquals(host.getContestant().getId(), participationDAO.getByToken(newToken).getContestant().getId());
+        quizService.joinMultiplayerRoom(replay.sessionId(), "Anonym 2", UUID.randomUUID().toString());
+        users.deleteAccount(user.getId());
+        var old = participationDAO.getByToken(host.getParticipantToken());
+        var current = participationDAO.getByToken(newToken);
+        assertEquals("Anonym 3", old.getContestant().getUsername());
+        assertEquals("Anonym 3", current.getContestant().getUsername());
+        assertNull(old.getUser());
+        assertNull(current.getUser());
+        assertEquals(8, old.getScore());
+        assertEquals(0, current.getScore());
+    }
+
+    @Test
     void registeredNamesAreNumberedWithinFifteenCharacters() {
         String displayName = "PeterLangtNavnX";
         var host = quizService.createMultiplayerRoomWithFilters(
@@ -363,6 +397,10 @@ class QuizServiceTest {
                     FROM (SELECT lpad(cast(n AS text), 4, '0') AS code FROM generate_series(0, 9999) AS n) AS pool
                     WHERE code <> :oldCode AND code <> :freeCode
                     """).setParameter("oldCode", oldCode).setParameter("freeCode", freeCode).executeUpdate();
+            em.createNativeQuery("""
+                    UPDATE quizsession SET phase = 'FINISHED', finished = true, replayavailable = true
+                    WHERE roomcode = (SELECT min(roomcode) FROM quizsession WHERE phase = 'LOBBY')
+                    """).executeUpdate();
             em.getTransaction().commit();
         }
 

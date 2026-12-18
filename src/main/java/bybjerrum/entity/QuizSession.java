@@ -56,9 +56,14 @@ public class QuizSession {
     @Column(unique = true, length = 4)
     private String roomCode;
     private Integer hostContestantId;
+    private Integer roomSeriesId;
+    private Boolean replayAvailable;
 
     @Enumerated(EnumType.STRING)
     private ScoringMode scoringMode;
+
+    @Enumerated(EnumType.STRING)
+    private QuestionOrder questionOrder;
 
     public QuizSession(int numberOfQuestions, Difficulty difficulty, Category category) {
         this.numberOfQuestions = numberOfQuestions;

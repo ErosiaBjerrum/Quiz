@@ -5,13 +5,19 @@ import bybjerrum.entity.ContestantQuizSession;
 import bybjerrum.entity.Question;
 import bybjerrum.entity.QuizPhase;
 import bybjerrum.entity.QuizSession;
+import bybjerrum.entity.ScoringMode;
 import bybjerrum.entity.User;
+import io.javalin.http.BadRequestResponse;
+import io.javalin.http.ForbiddenResponse;
 import io.javalin.http.HttpResponseException;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
+import jakarta.persistence.LockModeType;
 import lombok.RequiredArgsConstructor;
 import org.hibernate.SessionFactory;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -106,7 +112,11 @@ public class QuizSessionDAO {
                 em.createNativeQuery("SELECT 1 FROM pg_advisory_xact_lock(:lock)", Integer.class)
                         .setParameter("lock", ROOM_CODE_LOCK).getSingleResult();
                 String code = availableRoomCode(em);
-                em.createQuery("UPDATE QuizSession q SET q.roomCode = null WHERE q.roomCode = :code AND q.phase = :finished")
+                em.createQuery("""
+                        UPDATE QuizSession q SET q.roomCode = null
+                        WHERE q.roomCode = :code AND q.phase = :finished
+                          AND (q.replayAvailable IS NULL OR q.replayAvailable = false)
+                        """)
                         .setParameter("code", code).setParameter("finished", QuizPhase.FINISHED).executeUpdate();
 
                 em.persist(host);
@@ -139,29 +149,109 @@ public class QuizSessionDAO {
 
     public <T> T withLockedRoomParticipants(int sessionId,
             BiFunction<QuizSession, List<ContestantQuizSession>, T> action) {
+        return withLockedRoomParticipants(sessionId, (em, room, players) -> action.apply(room, players));
+    }
+
+    @FunctionalInterface
+    public interface RoomAction<T> {
+        T apply(EntityManager em, QuizSession room, List<ContestantQuizSession> players);
+    }
+
+    public <T> T withLockedRoomParticipants(int sessionId, RoomAction<T> action) {
         return emf.unwrap(SessionFactory.class).fromTransaction(em -> {
             QuizSession room = lockRoom(em, sessionId);
-            return action.apply(room, room == null ? List.of() : ContestantQuizSessionDAO.getAllBySessionId(em, sessionId));
+            return action.apply(em, room, room == null ? List.of() : ContestantQuizSessionDAO.getAllBySessionId(em, sessionId));
         });
     }
 
     public void abortMultiplayerRoom(int sessionId) {
         emf.unwrap(SessionFactory.class).inTransaction(em -> {
             QuizSession room = lockRoom(em, sessionId);
-            if (room != null && room.getHostContestantId() != null && !room.isFinished()) {
+            if (room != null && room.getHostContestantId() != null &&
+                    (!room.isFinished() || Boolean.TRUE.equals(room.getReplayAvailable()))) {
                 room.setPhase(QuizPhase.FINISHED);
                 room.setFinished(true);
                 room.setRoomCode(null);
+                room.setReplayAvailable(false);
             }
         });
     }
 
     public void closeAbandonedMultiplayerRooms() {
-        emf.unwrap(SessionFactory.class).inTransaction(em -> em.createMutationQuery("""
+        emf.unwrap(SessionFactory.class).inTransaction(em -> {
+            em.createMutationQuery("""
                 UPDATE QuizSession q SET q.phase = :finished, q.finished = true, q.roomCode = null
                 WHERE q.hostContestantId IS NOT NULL AND q.finished = false
                   AND (q.phase IS NULL OR q.phase <> :finished)
-                """).setParameter("finished", QuizPhase.FINISHED).executeUpdate());
+                """).setParameter("finished", QuizPhase.FINISHED).executeUpdate();
+            em.createMutationQuery("UPDATE QuizSession q SET q.replayAvailable = false WHERE q.replayAvailable = true")
+                    .executeUpdate();
+        });
+    }
+
+    public record ReplayPlayer(String participantToken, Long userId) {}
+    public record ReplayRoom(int sessionId, String roomCode, Map<String, ReplayPlayer> players) {}
+
+    public ReplayRoom replayRoom(int sessionId, String hostToken, Set<String> connectedTokens) {
+        return emf.unwrap(SessionFactory.class).fromTransaction(em -> {
+            // Account deletion and admission lock accounts before rooms.
+            var userIds = em.createQuery("""
+                    SELECT DISTINCT p.user.id FROM ContestantQuizSession p
+                    WHERE p.quizSession.id = :id AND p.user IS NOT NULL ORDER BY p.user.id
+                    """, Long.class).setParameter("id", sessionId).getResultList();
+            userIds.forEach(id -> em.find(User.class, id, LockModeType.PESSIMISTIC_READ));
+            QuizSession previous = lockRoom(em, sessionId);
+            if (previous == null || !Boolean.TRUE.equals(previous.getReplayAvailable())
+                    || previous.getPhase() != QuizPhase.FINISHED || previous.getRoomCode() == null) {
+                throw new BadRequestResponse("Quizrummet kan ikke genbruges.");
+            }
+            var players = ContestantQuizSessionDAO.getAllBySessionId(em, sessionId).stream()
+                    .filter(player -> connectedTokens.contains(player.getParticipantToken())).toList();
+            if (players.stream().noneMatch(player -> hostToken.equals(player.getParticipantToken())
+                    && player.getContestant().getId() == previous.getHostContestantId())) {
+                throw new ForbiddenResponse("Kun værten kan starte en ny quiz.");
+            }
+
+            var next = new QuizSession(0, null, null);
+            next.setHostContestantId(previous.getHostContestantId());
+            next.setRoomCode(previous.getRoomCode());
+            next.setRoomSeriesId(previous.getRoomSeriesId() == null ? previous.getId() : previous.getRoomSeriesId());
+            next.setQuestions(new ArrayList<>());
+            next.setScoringMode(ScoringMode.CLASSIC);
+            previous.setRoomCode(null);
+            previous.setReplayAvailable(false);
+            em.flush();
+            em.persist(next);
+
+            Map<String, ReplayPlayer> tokens = new HashMap<>();
+            for (var player : players) {
+                var participation = new ContestantQuizSession(player.getContestant(), next);
+                participation.setUser(player.getUser());
+                em.persist(participation);
+                tokens.put(player.getParticipantToken(), new ReplayPlayer(participation.getParticipantToken(),
+                        player.getUser() == null ? null : player.getUser().getId()));
+            }
+            return new ReplayRoom(next.getId(), next.getRoomCode(), tokens);
+        });
+    }
+
+    public void releaseReplayRoom(int sessionId) {
+        emf.unwrap(SessionFactory.class).inTransaction(em -> {
+            QuizSession room = lockRoom(em, sessionId);
+            if (room != null) room.setReplayAvailable(false);
+        });
+    }
+
+    public List<Long> previouslyPresentedQuestionIds(EntityManager em, QuizSession room) {
+        if (room.getRoomSeriesId() == null) return List.of();
+        return em.createQuery("""
+                SELECT coalesce(item.originalId, item.id) FROM QuizSession q JOIN q.questions item
+                WHERE (q.id = :series OR q.roomSeriesId = :series) AND q.id < :current
+                ORDER BY q.id, INDEX(item)
+                """, Long.class)
+                .setParameter("series", room.getRoomSeriesId())
+                .setParameter("current", room.getId())
+                .getResultList();
     }
 
     public QuizSession startMultiplayerRoom(int sessionId, Set<String> connectedTokens, RoomQuestionSelection selection) {
@@ -182,7 +272,7 @@ public class QuizSessionDAO {
     private String availableRoomCode(EntityManager em) {
         var activeCodes = new HashSet<>(em.createQuery(
                         "SELECT q.roomCode FROM QuizSession q WHERE q.roomCode IS NOT NULL "
-                                + "AND (q.phase IS NULL OR q.phase <> :finished)", String.class)
+                                + "AND (q.phase IS NULL OR q.phase <> :finished OR q.replayAvailable = true)", String.class)
                 .setParameter("finished", QuizPhase.FINISHED).getResultList());
         int start = ThreadLocalRandom.current().nextInt(ROOM_CODE_COUNT);
         for (int i = 0; i < ROOM_CODE_COUNT; i++) {

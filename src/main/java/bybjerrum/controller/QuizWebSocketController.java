@@ -1,10 +1,13 @@
 package bybjerrum.controller;
 
 import bybjerrum.dao.QuestionHistoryDAO.Presentation;
+import bybjerrum.dto.QuestionPresentationTiming;
+import bybjerrum.dto.StartQuizRequestDTO;
 import bybjerrum.entity.ContestantQuizSession;
 import bybjerrum.entity.Question;
 import bybjerrum.entity.QuizPhase;
 import bybjerrum.entity.QuizSession;
+import bybjerrum.entity.ScoringMode;
 import bybjerrum.mapper.QuestionMapper;
 import bybjerrum.service.QuizService;
 import bybjerrum.service.QuizService.AnswerRejection;
@@ -17,6 +20,8 @@ import jakarta.persistence.PersistenceException;
 import lombok.extern.slf4j.Slf4j;
 
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -38,6 +43,7 @@ import static bybjerrum.entity.QuizQuestionReceipt.MAX_ROUNDS;
 public class QuizWebSocketController {
 
     private static final String ROOM_CONNECTION = "quizRoomConnection";
+    private static final String ROOM_CONNECTIONS = "quizRoomConnections";
     private static final String DELIVERED_QUESTION_IDS = "deliveredQuestionIds";
     private static final String PARTICIPANT_USER_ID = "participantUserId";
     private static final String CONNECTION_CHECK = "quizConnectionCheck";
@@ -61,17 +67,30 @@ public class QuizWebSocketController {
     private final Map<Integer, QuestionTimer> questionTimers = new ConcurrentHashMap<>();
     private final Map<Integer, StartCountdown> startCountdowns = new ConcurrentHashMap<>();
     private final Set<Integer> leaderboardRooms = ConcurrentHashMap.newKeySet();
+    private final Map<Integer, ReplayLobby> replayLobbies = new ConcurrentHashMap<>();
 
     private record RoomConnection(int sessionId, String participantToken, boolean host) {}
     private record PendingJoin(int sessionId, String username, Long userId, long issuedAtNanos) {}
-    public record RoomJoin(int sessionId, String roomCode, String participantToken) {}
+    public record RoomJoin(int sessionId, String roomCode, String participantToken,
+                           int numberOfQuestions, ScoringMode scoringMode) {
+        public RoomJoin(QuizSession session, String participantToken) {
+            this(session.getId(), session.getRoomCode(), participantToken, session.getNumberOfQuestions(),
+                    session.getScoringMode() == null ? ScoringMode.CLASSIC : session.getScoringMode());
+        }
+    }
     private record QuestionTimer(long startedAtNanos, ScheduledFuture<?> task) {}
     private record Progress(int current, int total) {}
+    private record ReplayPreviewRequest(String key, StartQuizRequestDTO settings) {}
     private enum NextAction { NEXT_QUESTION, SHOW_LEADERBOARD, SHOW_RESULT }
 
     private static class StartCountdown {
         private int secondsLeft = START_COUNTDOWN_SECONDS;
         private ScheduledFuture<?> timer;
+    }
+
+    private static class ReplayLobby {
+        private boolean configuring = true;
+        private final Set<String> pendingTokens = new HashSet<>();
     }
 
     public QuizWebSocketController(QuizService quizService) {
@@ -131,7 +150,7 @@ public class QuizWebSocketController {
         String participantToken = UUID.randomUUID().toString();
         pendingJoins.put(participantToken, new PendingJoin(session.getId(), username, userId, nanoClock.getAsLong()));
         timer.schedule(() -> pendingJoins.remove(participantToken), JOIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-        return new RoomJoin(session.getId(), session.getRoomCode(), participantToken);
+        return new RoomJoin(session, participantToken);
     }
 
     public List<String> getRoomParticipants(int sessionId, String participantToken) {
@@ -163,15 +182,14 @@ public class QuizWebSocketController {
                 return;
             }
 
-            int sessionId = member.sessionId();
-            Set<WsContext> connections = rooms.getOrDefault(sessionId, Set.of());
+            Set<WsContext> connections = ctx.attribute(ROOM_CONNECTIONS);
             // The final answer, timer and host commands share the same room state.
             synchronized (connections) {
                 if (!connections.contains(ctx)) {
                     ctx.closeSession(1008, "Room access denied");
                     return;
                 }
-                handleCommand(ctx, member, connections, ctx.message(), receivedAtNanos);
+                handleCommand(ctx, ctx.attribute(ROOM_CONNECTION), connections, ctx.message(), receivedAtNanos);
             }
         });
 
@@ -179,16 +197,17 @@ public class QuizWebSocketController {
             RoomConnection member = ctx.attribute(ROOM_CONNECTION);
             if (member == null) return;
 
-            Set<WsContext> connections = rooms.getOrDefault(member.sessionId(), Set.of());
+            Set<WsContext> connections = ctx.attribute(ROOM_CONNECTIONS);
             synchronized (connections) {
+                RoomConnection currentMember = ctx.attribute(ROOM_CONNECTION);
                 ScheduledFuture<?> check = ctx.attribute(CONNECTION_CHECK);
                 if (check != null) check.cancel(false);
                 if (connections.contains(ctx) && connections.remove(ctx) && connections.stream()
-                        .noneMatch(connection -> member.equals(connection.attribute(ROOM_CONNECTION)))) {
+                        .noneMatch(connection -> currentMember.equals(connection.attribute(ROOM_CONNECTION)))) {
                     try {
-                        leaveQuiz(member, connections);
+                        leaveQuiz(currentMember, connections);
                     } catch (PersistenceException e) {
-                        abortRoom(member.sessionId(), connections, e);
+                        abortRoom(currentMember.sessionId(), connections, e);
                     }
                 }
             }
@@ -269,6 +288,7 @@ public class QuizWebSocketController {
                     return;
                 }
             }
+            ctx.attribute(ROOM_CONNECTIONS, connections);
             ctx.attribute(ROOM_CONNECTION, new RoomConnection(sessionId, participantToken, host));
             if (player.getUser() != null) ctx.attribute(PARTICIPANT_USER_ID, player.getUser().getId());
             ctx.attribute(DELIVERED_QUESTION_IDS, new long[MAX_ROUNDS]);
@@ -285,9 +305,15 @@ public class QuizWebSocketController {
         }
         if (host) roomDeadlines.remove(sessionId);
         watchConnection(ctx);
-        var lobby = quizService.getLobbyStatus(sessionId, connectedTokens(connections));
-        ctx.send(message("READY", lobby));
-        broadcast(sessionId, message("PARTICIPANTS_UPDATED", lobby), ctx);
+        ReplayLobby replay = replayLobbies.get(sessionId);
+        if (replay != null) {
+            ctx.send(message("READY", replayStatus(sessionId, connections, replay)));
+            broadcastReplayLobby(sessionId, connections, replay);
+        } else {
+            var lobby = quizService.getLobbyStatus(sessionId, connectedTokens(connections));
+            ctx.send(message("READY", lobby));
+            broadcast(sessionId, message("PARTICIPANTS_UPDATED", lobby), ctx);
+        }
     }
 
     private boolean hasOpenHost(Set<WsContext> connections) {
@@ -324,8 +350,18 @@ public class QuizWebSocketController {
                 acknowledgePresentation(ctx, member, message.substring("PRESENTED:".length()));
             } else if (startCountdowns.containsKey(sessionId)) {
                 sendError(ctx, "Quiz countdown is active");
+            } else if (message.equals("REPLAY")) {
+                replayQuiz(member, connections);
+            } else if (message.equals("REPLAY_ACCEPT") || message.equals("REPLAY_DECLINE")) {
+                answerReplayInvitation(ctx, member, connections, message.equals("REPLAY_ACCEPT"));
+            } else if (message.startsWith("REPLAY_PREVIEW:")) {
+                previewReplay(ctx, member, message.substring("REPLAY_PREVIEW:".length()));
+            } else if (message.startsWith("REPLAY_CONFIGURE:")) {
+                configureReplay(member, connections, message.substring("REPLAY_CONFIGURE:".length()));
             } else if (message.equals("START")) {
-                startQuiz(ctx, member, connections);
+                startQuiz(ctx, member, connections, false);
+            } else if (message.equals("START_WITHOUT_PENDING")) {
+                startQuiz(ctx, member, connections, true);
             } else if (message.equals("NEXT") || message.equals("CONTINUE")) {
                 advanceMultiplayerQuiz(member, connections, message.equals("CONTINUE"));
             } else if (message.startsWith("ANSWER:")) {
@@ -340,7 +376,10 @@ public class QuizWebSocketController {
                     throw AnswerRejection.QUESTION_NOT_ACTIVE.response();
                 }
                 long elapsedNanos = receivedAtNanos - questionTimer.startedAtNanos();
-                if (elapsedNanos < 0 || elapsedNanos > TimeUnit.MILLISECONDS.toNanos(MULTIPLAYER_QUESTION_DURATION_MS)) {
+                if (elapsedNanos < 0) {
+                    throw AnswerRejection.QUESTION_NOT_STARTED.response();
+                }
+                if (elapsedNanos > TimeUnit.MILLISECONDS.toNanos(MULTIPLAYER_QUESTION_DURATION_MS)) {
                     throw AnswerRejection.QUESTION_DEADLINE_PASSED.response();
                 }
                 quizService.submitMultiplayerAnswer(sessionId, participantToken, answerId,
@@ -368,6 +407,7 @@ public class QuizWebSocketController {
         stopCountdown(sessionId);
         cancelQuestionTimer(sessionId);
         leaderboardRooms.remove(sessionId);
+        replayLobbies.remove(sessionId);
         roomDeadlines.put(sessionId, nanoClock.getAsLong());
         var players = List.copyOf(connections);
         connections.clear();
@@ -409,10 +449,119 @@ public class QuizWebSocketController {
         }
     }
 
-    private void startQuiz(WsContext ctx, RoomConnection member, Set<WsContext> connections) {
+    private void replayQuiz(RoomConnection member, Set<WsContext> connections) {
+        if (!member.host()) throw new BadRequestResponse("Kun værten kan starte en ny quiz.");
+        int previousId = member.sessionId();
+        var next = quizService.replayRoom(previousId, member.participantToken(), connectedTokens(connections));
+        int sessionId = next.sessionId();
+        var replay = new ReplayLobby();
+        for (WsContext connection : List.copyOf(connections)) {
+            RoomConnection previous = connection.attribute(ROOM_CONNECTION);
+            var player = next.players().get(previous.participantToken());
+            if (player == null) {
+                connections.remove(connection);
+                continue;
+            }
+            connection.attribute(ROOM_CONNECTION, new RoomConnection(sessionId, player.participantToken(), previous.host()));
+            connection.attribute(DELIVERED_QUESTION_IDS, new long[MAX_ROUNDS]);
+            if (player.userId() == null) connection.attributeMap().remove(PARTICIPANT_USER_ID);
+            else connection.attribute(PARTICIPANT_USER_ID, player.userId());
+            if (!previous.host()) replay.pendingTokens.add(player.participantToken());
+        }
+        replayLobbies.put(sessionId, replay);
+        rooms.put(sessionId, connections);
+        rooms.remove(previousId, connections);
+        broadcast(sessionId, null, connection -> {
+            RoomConnection current = connection.attribute(ROOM_CONNECTION);
+            return message(current.host() ? "REPLAY_CONFIGURATION" : "REPLAY_INVITATION");
+        });
+    }
+
+    private QuizService.ReplayLobbyStatus replayStatus(int sessionId, Set<WsContext> connections, ReplayLobby replay) {
+        return quizService.getReplayLobbyStatus(sessionId, connectedTokens(connections), replay.pendingTokens, replay.configuring);
+    }
+
+    private void broadcastReplayLobby(int sessionId, Set<WsContext> connections, ReplayLobby replay) {
+        String lobbyMessage = message("REPLAY_LOBBY", replayStatus(sessionId, connections, replay));
+        for (WsContext connection : connections) {
+            RoomConnection player = connection.attribute(ROOM_CONNECTION);
+            if (connection.session.isOpen() && !replay.pendingTokens.contains(player.participantToken())
+                    && !(player.host() && replay.configuring)) {
+                try {
+                    connection.send(lobbyMessage);
+                } catch (Exception e) {
+                    log.debug("Could not send quiz message to WebSocket {}", connection.sessionId(), e);
+                }
+            }
+        }
+    }
+
+    private void answerReplayInvitation(WsContext ctx, RoomConnection member, Set<WsContext> connections, boolean accepted) {
+        int sessionId = member.sessionId();
+        ReplayLobby replay = replayLobbies.get(sessionId);
+        if (replay == null || !replay.pendingTokens.remove(member.participantToken())) {
+            throw new BadRequestResponse("Invitationen er ikke længere aktiv.");
+        }
+        if (accepted) {
+            broadcastReplayLobby(sessionId, connections, replay);
+        } else {
+            connections.remove(ctx);
+            leaveQuiz(member, connections);
+            ctx.send(message("REPLAY_DECLINED"));
+            ctx.closeSession(1000, "Invitation declined");
+        }
+    }
+
+    private ReplayLobby requireConfiguringReplay(RoomConnection member) {
+        ReplayLobby replay = replayLobbies.get(member.sessionId());
+        if (!member.host() || replay == null || !replay.configuring) {
+            throw new BadRequestResponse("Quizzen kan ikke konfigureres.");
+        }
+        return replay;
+    }
+
+    private <T> T readReplayRequest(String body, Class<T> type) {
+        try {
+            return java.util.Objects.requireNonNull(objectMapper.readValue(body, type));
+        } catch (Exception e) {
+            throw new BadRequestResponse("Ugyldig quizopsætning.");
+        }
+    }
+
+    private void previewReplay(WsContext ctx, RoomConnection member, String body) {
+        requireConfiguringReplay(member);
+        var request = readReplayRequest(body, ReplayPreviewRequest.class);
+        if (request.key() == null || request.settings() == null) throw new BadRequestResponse("Ugyldig quizopsætning.");
+        var preview = quizService.previewReplay(member.sessionId(), member.participantToken(), request.settings());
+        ctx.send(message("REPLAY_PREVIEW", Map.of("key", request.key(), "preview", preview)));
+    }
+
+    private void configureReplay(RoomConnection member, Set<WsContext> connections, String body) {
+        ReplayLobby replay = requireConfiguringReplay(member);
+        quizService.configureReplay(member.sessionId(), member.participantToken(), readReplayRequest(body, StartQuizRequestDTO.class));
+        replay.configuring = false;
+        broadcastReplayLobby(member.sessionId(), connections, replay);
+    }
+
+    private void startQuiz(WsContext ctx, RoomConnection member, Set<WsContext> connections, boolean skipPending) {
+        int sessionId = member.sessionId();
+        ReplayLobby replay = replayLobbies.get(sessionId);
+        Set<String> ready = connectedTokens(connections);
+        if (replay != null) {
+            if (!member.host()) throw new BadRequestResponse("Kun værten kan starte quizzen.");
+            var status = replayStatus(sessionId, connections, replay);
+            if (!status.canStart()) throw new BadRequestResponse("Der skal være mindst 2 spillere klar.");
+            if (!skipPending && !status.pendingNames().isEmpty()) {
+                ctx.send(message("REPLAY_START_CONFIRM", Map.of("names", status.pendingNames())));
+                return;
+            }
+            ready.removeAll(replay.pendingTokens);
+        } else if (skipPending) {
+            throw new BadRequestResponse("Der er ingen invitationer at afvente.");
+        }
         QuizSession quiz;
         try {
-            quiz = quizService.startMultiplayerQuiz(member.sessionId(), member.participantToken(), connectedTokens(connections));
+            quiz = quizService.startMultiplayerQuiz(sessionId, member.participantToken(), ready);
         } catch (HttpResponseException e) {
             throw e;
         } catch (RuntimeException e) {
@@ -420,7 +569,20 @@ public class QuizWebSocketController {
             sendError(ctx, "Quizzen kunne ikke startes. Prøv igen.");
             return;
         }
-        startCountdown(member.sessionId(), connections, quiz.getQuestions().getFirst(), quiz.getNumberOfQuestions());
+        if (replay != null) {
+            for (WsContext connection : List.copyOf(connections)) {
+                RoomConnection player = connection.attribute(ROOM_CONNECTION);
+                if (!ready.contains(player.participantToken())) {
+                    connections.remove(connection);
+                    if (connection.session.isOpen()) {
+                        connection.send(message("REPLAY_EXCLUDED"));
+                        connection.closeSession(1000, "Invitation expired at start");
+                    }
+                }
+            }
+            replayLobbies.remove(sessionId);
+        }
+        startCountdown(sessionId, connections, quiz.getQuestions().getFirst(), quiz.getNumberOfQuestions(), quiz.getScoringMode());
     }
 
     private void advanceMultiplayerQuiz(RoomConnection member, Set<WsContext> connections, boolean continueFromLeaderboard) {
@@ -443,7 +605,7 @@ public class QuizWebSocketController {
         if (question == null) {
             broadcast(sessionId, message("QUIZ_FINISHED", Map.of("rows", quizService.getMultiplayerStandings(sessionId))));
         } else {
-            sendQuestion(sessionId, question, new Progress(completed + 1, session.getNumberOfQuestions()));
+            sendQuestion(sessionId, question, new Progress(completed + 1, session.getNumberOfQuestions()), session.getScoringMode());
         }
     }
 
@@ -461,6 +623,8 @@ public class QuizWebSocketController {
 
     private void leaveQuiz(RoomConnection member, Set<WsContext> connections) {
         int sessionId = member.sessionId();
+        ReplayLobby replay = replayLobbies.get(sessionId);
+        if (replay != null) replay.pendingTokens.remove(member.participantToken());
         var outcome = quizService.leaveMultiplayerQuiz(sessionId, member.participantToken());
 
         if (outcome == QuizService.LeaveOutcome.HOST_LEFT || outcome == QuizService.LeaveOutcome.NOT_ENOUGH_PLAYERS) {
@@ -468,8 +632,13 @@ public class QuizWebSocketController {
             stopCountdown(sessionId);
             leaderboardRooms.remove(sessionId);
             cancelQuestionTimer(sessionId);
+            replayLobbies.remove(sessionId);
             broadcast(sessionId, message(outcome.name()));
         } else if (outcome == QuizService.LeaveOutcome.PARTICIPANT_LEFT) {
+            if (replay != null) {
+                broadcastReplayLobby(sessionId, connections, replay);
+                return;
+            }
             broadcast(sessionId, message("PARTICIPANTS_UPDATED",
                     quizService.getLobbyStatus(sessionId, connectedTokens(connections))));
             if (leaderboardRooms.contains(sessionId)) {
@@ -485,7 +654,8 @@ public class QuizWebSocketController {
         }
     }
 
-    private void startCountdown(int sessionId, Set<WsContext> connections, Question firstQuestion, int totalQuestions) {
+    private void startCountdown(int sessionId, Set<WsContext> connections, Question firstQuestion, int totalQuestions,
+                                ScoringMode scoringMode) {
         StartCountdown countdown = new StartCountdown();
         startCountdowns.put(sessionId, countdown);
         broadcast(sessionId, countdownMessage(countdown.secondsLeft));
@@ -496,7 +666,7 @@ public class QuizWebSocketController {
                     broadcast(sessionId, countdownMessage(countdown.secondsLeft));
                 } else {
                     stopCountdown(sessionId);
-                    sendQuestion(sessionId, firstQuestion, new Progress(1, totalQuestions));
+                    sendQuestion(sessionId, firstQuestion, new Progress(1, totalQuestions), scoringMode);
                 }
             }
         }, 1, 1, TimeUnit.SECONDS);
@@ -587,18 +757,28 @@ public class QuizWebSocketController {
             return message("FEEDBACK", Map.of(
                     "correct", feedback.correctTokens().contains(member.participantToken()),
                     "correctAnswerId", feedback.correctAnswerId(),
+                    "opponentAnswers", feedback.playerAnswers().entrySet().stream()
+                            .filter(entry -> !entry.getKey().equals(member.participantToken()))
+                            .map(Map.Entry::getValue).toList(),
                     "nextAction", action));
         });
     }
 
-    private void sendQuestion(int sessionId, Question question, Progress progress) {
+    private void sendQuestion(int sessionId, Question question, Progress progress, ScoringMode scoringMode) {
         var questionView = QuestionMapper.toCurrentQuestionDTO(question, sessionId, progress.current() - 1);
+        var presentation = scoringMode == ScoringMode.SPEED_BONUS
+                ? QuestionPresentationTiming.forQuestion(questionView) : null;
+        long presentationDuration = presentation == null ? 0 : presentation.duration();
         long serverTime = System.currentTimeMillis();
-        long startedAtNanos = System.nanoTime();
-        long deadline = serverTime + MULTIPLAYER_QUESTION_DURATION_MS;
+        long startedAtNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(presentationDuration);
+        long answerStart = serverTime + presentationDuration;
+        long deadline = answerStart + MULTIPLAYER_QUESTION_DURATION_MS;
         startQuestionTimer(sessionId, progress.current() - 1, startedAtNanos);
-        String questionMessage = message("QUESTION", Map.of(
-                "question", questionView, "progress", progress, "serverTime", serverTime, "deadline", deadline));
+        Map<String, Object> data = new HashMap<>(Map.of(
+                "question", questionView, "progress", progress, "serverTime", serverTime,
+                "answerStart", answerStart, "deadline", deadline));
+        if (presentation != null) data.put("presentation", presentation);
+        String questionMessage = message("QUESTION", data);
         broadcast(sessionId, null, connection -> {
             long[] delivered = connection.attribute(DELIVERED_QUESTION_IDS);
             delivered[progress.current() - 1] = question.getId();

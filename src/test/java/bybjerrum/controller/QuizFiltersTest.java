@@ -8,6 +8,7 @@ import bybjerrum.entity.Answer;
 import bybjerrum.entity.Category;
 import bybjerrum.entity.Difficulty;
 import bybjerrum.entity.Question;
+import bybjerrum.entity.QuestionOrder;
 import bybjerrum.entity.QuizPhase;
 import bybjerrum.entity.QuizSession;
 import bybjerrum.entity.ScoringMode;
@@ -88,6 +89,7 @@ class QuizFiltersTest {
         var ids = new HashSet<Long>();
         int easy = 0;
         int nature = 0;
+        int previousPoints = 0;
         JsonNode round = quiz.path("round");
         for (int i = 0; i < 10; i++) {
             assertEquals(i + 1, round.path("progress").path("current").asInt());
@@ -102,6 +104,8 @@ class QuizFiltersTest {
             assertEquals(text.startsWith("Natur") ? "Natur" : "Historie", question.path("category").asText());
             if (text.startsWith("Natur")) nature++;
             int points = pointsFor(question);
+            assertTrue(points >= previousPoints);
+            previousPoints = points;
             assertEquals(points, question.path("basePoints").intValue());
             if (points == 1) easy++;
             String feedback = given().port(app.port()).header("X-Quiz-Token", participantToken)
@@ -131,6 +135,37 @@ class QuizFiltersTest {
     }
 
     @Test
+    void randomQuestionOrderIsStoredForBothGameModes() throws Exception {
+        for (String route : List.of("/quizzes", "/quizzes/rooms")) {
+            var settings = new HashMap<>(settings("Tester", 5));
+            settings.put("questionOrder", "RANDOM");
+            int sessionId = post(route, settings, 201).path("sessionId").asInt();
+            HibernateConfig.getEntityManagerFactoryForTest().unwrap(SessionFactory.class).inSession(em ->
+                    assertEquals(QuestionOrder.RANDOM, em.find(QuizSession.class, sessionId).getQuestionOrder()));
+        }
+    }
+
+    @Test
+    void hostAndJoiningParticipantReceiveTheSameLobbySettings() throws Exception {
+        for (ScoringMode scoringMode : ScoringMode.values()) {
+            int count = scoringMode == ScoringMode.CLASSIC ? 5 : 10;
+            var settings = new HashMap<>(settings("Vært", count));
+            settings.put("scoringMode", scoringMode.name());
+            JsonNode host = post("/quizzes/rooms", settings, 201);
+            JsonNode guest = post("/quizzes/rooms/join",
+                    Map.of("username", "Gæst", "roomCode", host.path("roomCode").asText()), 200);
+
+            for (JsonNode room : List.of(host, guest)) {
+                assertEquals(count, room.path("numberOfQuestions").asInt());
+                assertEquals(scoringMode.name(), room.path("scoringMode").asText());
+            }
+            assertEquals(host.path("sessionId"), guest.path("sessionId"));
+            assertEquals(host.path("roomCode"), guest.path("roomCode"));
+            assertNotEquals(host.path("participantToken"), guest.path("participantToken"));
+        }
+    }
+
+    @Test
     void speedBonusUsesFilteredQuestionsAndIgnoresMissingAndLateAnswers() throws Exception {
         var settings = new java.util.HashMap<>(settings("Vært", 5));
         settings.put("scoringMode", "SPEED_BONUS");
@@ -143,13 +178,15 @@ class QuizFiltersTest {
             assertTrue(lobby.getQuestions().isEmpty());
             assertEquals(5, lobby.getNumberOfQuestions());
             assertEquals(ScoringMode.SPEED_BONUS, lobby.getScoringMode());
+            assertEquals(QuestionOrder.ASCENDING, lobby.getQuestionOrder());
             assertEquals(Set.of(Difficulty.VERY_EASY, Difficulty.VERY_HARD), lobby.getDifficultyFilters());
             assertEquals(Set.of(firstCategory, secondCategory),
                     Set.copyOf(lobby.getCategoryFilters().stream().map(Category::getId).toList()));
         });
         JsonNode guest = post("/quizzes/rooms/join",
                 Map.of("username", "Gæst", "roomCode", room.get("roomCode").asText()), 200);
-        assertFalse(guest.has("totalQuestions"));
+        assertEquals(5, guest.path("numberOfQuestions").asInt());
+        assertEquals("SPEED_BONUS", guest.path("scoringMode").asText());
 
         BlockingQueue<JsonNode> messages = new LinkedBlockingQueue<>();
         BlockingQueue<JsonNode> guestMessages = new LinkedBlockingQueue<>();
@@ -163,16 +200,36 @@ class QuizFiltersTest {
                 var questions = new HashSet<Long>();
                 int hostMax = 0;
                 int guestMax = 0;
+                int previousPoints = 0;
                 for (int round = 0; round < 5; round++) {
                     JsonNode data = awaitEvent(messages, "QUESTION");
+                    assertEquals(data, awaitEvent(guestMessages, "QUESTION"));
                     JsonNode question = data.path("question");
                     assertTrue(questions.add(question.get("id").asLong()));
                     String text = question.get("text").asText();
                     assertTrue(text.startsWith("Natur") || text.startsWith("Historie"), text);
-                    assertEquals(30_000, data.get("deadline").asLong() - data.get("serverTime").asLong());
+                    long answerStart = data.path("answerStart").asLong();
+                    var presentation = data.path("presentation");
+                    assertEquals(150, presentation.path("metadataCharacterMillis").asInt());
+                    assertEquals(55, presentation.path("questionCharacterMillis").asInt());
+                    long difficultyOffset = question.path("category").asText().length() * 150L + 300;
+                    long questionOffset = difficultyOffset + presentation.path("difficultyLabel").asText().length() * 150L + 300;
+                    long presentationDuration = questionOffset + text.length() * 55L + 1200;
+                    assertEquals(difficultyOffset, presentation.path("difficultyOffset").asLong());
+                    assertEquals(questionOffset, presentation.path("questionOffset").asLong());
+                    assertEquals(presentationDuration, presentation.path("duration").asLong());
+                    assertEquals(presentationDuration, answerStart - data.path("serverTime").asLong());
+                    assertEquals(30_000, data.path("deadline").asLong() - answerStart);
                     assertEquals(pointsFor(question), question.path("basePoints").intValue());
+                    assertTrue(pointsFor(question) >= previousPoints);
+                    previousPoints = pointsFor(question);
                     hostMax += pointsFor(question) * 500;
                     long answerId = correctAnswerId(question);
+                    if (round == 0) {
+                        hostSocket.sendText("ANSWER:" + answerId, true).get(5, TimeUnit.SECONDS);
+                        assertEquals("QUESTION_NOT_STARTED", nextEvent(messages, "ERROR", 5).path("code").asText());
+                    }
+                    Thread.sleep(Math.max(0, answerStart - System.currentTimeMillis() + 50));
                     hostSocket.sendText("ANSWER:" + answerId, true).get(5, TimeUnit.SECONDS);
                     nextEvent(messages, "ANSWER_RECEIVED", 5);
                     if (round < 4) {
@@ -182,9 +239,18 @@ class QuizFiltersTest {
                     JsonNode feedback = nextEvent(messages, "FEEDBACK", 35);
                     assertEquals(answerId, feedback.path("correctAnswerId").asLong());
                     assertTrue(feedback.path("correct").booleanValue());
+                    assertEquals(1, feedback.path("opponentAnswers").size());
+                    assertEquals("Gæst", feedback.path("opponentAnswers").get(0).path("name").asText());
+                    if (round < 4) {
+                        assertEquals(answerId, feedback.path("opponentAnswers").get(0).path("answerId").asLong());
+                    } else {
+                        assertTrue(feedback.path("opponentAnswers").get(0).path("answerId").isNull());
+                    }
                     JsonNode guestFeedback = awaitEvent(guestMessages, "FEEDBACK");
                     assertEquals(answerId, guestFeedback.path("correctAnswerId").asLong());
                     assertEquals(JSON.getNodeFactory().booleanNode(round < 4), guestFeedback.path("correct"));
+                    assertEquals(JSON.valueToTree(List.of(Map.of("name", "Vært", "answerId", answerId))),
+                            guestFeedback.path("opponentAnswers"));
                     if (round == 4) {
                         guestSocket.sendText("ANSWER:" + answerId, true).get(5, TimeUnit.SECONDS);
                         assertEquals("Question is not active", awaitEvent(guestMessages, "ERROR").path("message").asText());
@@ -238,6 +304,9 @@ class QuizFiltersTest {
                 .body(Map.of("username", "Tester", "numberOfQuestions", 5, "categoryIds", List.of(Long.MAX_VALUE)))
                 .post("/quizzes/rooms").then().statusCode(400).body("code", equalTo("INVALID_REQUEST"));
         for (String route : List.of("/quizzes", "/quizzes/rooms")) {
+            var invalidOrder = new HashMap<>(settings("Tester", 5));
+            invalidOrder.put("questionOrder", "UNKNOWN");
+            post(route, invalidOrder, 400);
             JsonNode error = post(route, settings("Tester", 15), 400);
             assertEquals("Not enough questions available", error.path("msg").asText());
             assertEquals("NOT_ENOUGH_QUESTIONS", error.path("code").asText());

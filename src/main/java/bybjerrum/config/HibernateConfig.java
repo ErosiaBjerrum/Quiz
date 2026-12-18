@@ -8,6 +8,7 @@ import org.hibernate.cfg.Configuration;
 import org.hibernate.service.ServiceRegistry;
 import bybjerrum.utils.Utils;
 
+import java.sql.SQLException;
 import java.util.Properties;
 
 public class HibernateConfig {
@@ -69,26 +70,47 @@ public class HibernateConfig {
 
     private static EntityManagerFactory createEMF() {
         try {
-            Configuration configuration = new Configuration();
-            Properties props = new Properties();
-
-            setBaseProperties(props);
             if (isIntegrationTest) {
+                Properties props = new Properties();
+                setBaseProperties(props);
                 setTestProperties(props);
-            } else if (System.getenv("DEPLOYED") != null) {
-                setDeployedProperties(props);
-            } else {
-                setDevProperties(props);
+                return buildSessionFactory(props);
             }
-            configuration.setProperties(props);
-            getAnnotationConfiguration(configuration);
-
-            ServiceRegistry serviceRegistry = new StandardServiceRegistryBuilder().applySettings(configuration.getProperties()).build();
-            return configuration.buildSessionFactory(serviceRegistry);
+            return createMigratedSessionFactory(applicationProperties());
         } catch (Throwable ex) {
             System.err.println("Initial SessionFactory creation failed." + ex);
             throw new ExceptionInInitializerError(ex);
         }
+    }
+
+    static SessionFactory createMigratedSessionFactory(Properties props) {
+        DatabaseMigrations.migrate(props);
+        props.setProperty("hibernate.hbm2ddl.auto", "validate");
+        return buildSessionFactory(props);
+    }
+
+    private static SessionFactory buildSessionFactory(Properties props) {
+        Configuration configuration = new Configuration();
+        configuration.setProperties(props);
+        getAnnotationConfiguration(configuration);
+        ServiceRegistry serviceRegistry = new StandardServiceRegistryBuilder().applySettings(configuration.getProperties()).build();
+        return configuration.buildSessionFactory(serviceRegistry);
+    }
+
+    private static Properties applicationProperties() {
+        Properties props = new Properties();
+        setBaseProperties(props);
+        if (System.getenv("DEPLOYED") != null) setDeployedProperties(props);
+        else setDevProperties(props);
+        return props;
+    }
+
+    public static int checkDatabaseBaseline() throws SQLException {
+        return DatabaseMigrations.checkBaseline(applicationProperties());
+    }
+
+    public static void baselineExistingDatabase(int version) throws SQLException {
+        DatabaseMigrations.baseline(applicationProperties(), version);
     }
 
     private static String getDBName() {
@@ -105,7 +127,7 @@ public class HibernateConfig {
     private static void setBaseProperties(Properties props) {
         props.put("hibernate.dialect", "org.hibernate.dialect.PostgreSQLDialect");
         props.put("hibernate.connection.driver_class", "org.postgresql.Driver");
-        props.put("hibernate.hbm2ddl.auto", "update");
+        props.put("hibernate.hbm2ddl.auto", "validate");
         props.put("hibernate.current_session_context_class", "thread");
         props.put("hibernate.show_sql", "false");
         props.put("hibernate.format_sql", "false");

@@ -2,6 +2,7 @@
 package bybjerrum.dao;
 
 import bybjerrum.entity.ContestantQuizSession;
+import bybjerrum.entity.Contestant;
 import bybjerrum.entity.User;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
@@ -9,7 +10,10 @@ import jakarta.persistence.LockModeType;
 import lombok.RequiredArgsConstructor;
 import org.hibernate.SessionFactory;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 @RequiredArgsConstructor
 public class UserDAO {
@@ -86,13 +90,16 @@ public class UserDAO {
                     """, Integer.class)
                     .setParameter("userId", userId)
                     .getResultList();
+            Map<Contestant, List<ContestantQuizSession>> nameConflicts = new LinkedHashMap<>();
             for (int sessionId : sessionIds) {
                 var players = ContestantQuizSessionDAO.getAllBySessionId(db, sessionId);
-                String name = anonymousName(players);
                 players.stream()
                         .filter(player -> player.getUser() != null && userId.equals(player.getUser().getId()))
-                        .forEach(player -> player.getContestant().setUsername(name));
+                        .forEach(player -> nameConflicts.computeIfAbsent(player.getContestant(), ignored -> new ArrayList<>())
+                                .addAll(players));
             }
+            // A contestant can belong to several quizzes in a reused room.
+            nameConflicts.forEach((contestant, players) -> contestant.setUsername(anonymousName(players)));
             db.createMutationQuery("update ContestantQuizSession p set p.user = null where p.user.id = :userId")
                     .setParameter("userId", userId)
                     .executeUpdate();

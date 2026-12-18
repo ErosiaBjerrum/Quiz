@@ -47,11 +47,8 @@ public class QuizController {
         QuizSession session = host.getQuizSession();
         webSocketController.awaitHost(session.getId());
 
-        ctx.header("Cache-Control", "no-store").status(201).json(Map.of(
-                "sessionId", session.getId(),
-                "roomCode", session.getRoomCode(),
-                "participantToken", host.getParticipantToken()
-        ));
+        ctx.header("Cache-Control", "no-store").status(201)
+                .json(new QuizWebSocketController.RoomJoin(session, host.getParticipantToken()));
     }
 
     public void joinMultiplayerRoom(Context ctx) {
@@ -135,8 +132,8 @@ public class QuizController {
         }
 
         return multiplayer
-                ? quizService.createMultiplayerRoomWithFilters(username, count, difficulties, categories, request.getScoringMode(), userId)
-                : quizService.startQuizWithFilters(username, count, difficulties, categories, userId);
+                ? quizService.createMultiplayerRoomWithFilters(username, count, difficulties, categories, request.getScoringMode(), userId, request.getQuestionOrder())
+                : quizService.startQuizWithFilters(username, count, difficulties, categories, userId, request.getQuestionOrder());
     }
 
     private <T> T readSetupRequest(Context ctx, Class<T> type) {

@@ -94,7 +94,7 @@ public class ApplicationConfig {
         var administration = new QuestionAdminController(sessions, new QuestionAdminService(emf), categoryDAO);
 
         QuizWebSocketController webSocketController =
-                new QuizWebSocketController(quizService);
+                new QuizWebSocketController(quizService, securityController.allowedOrigins());
 
         quizController.setWebSocketController(webSocketController);
 

@@ -387,7 +387,7 @@ class QuizServiceTest {
         String freeCode = oldCode.equals("0000") ? "0001" : "0000";
         host.setScore(7);
         participationDAO.update(host);
-        quizService.leaveMultiplayerQuiz(finishedId, host.getParticipantToken());
+        quizService.abortMultiplayerQuiz(finishedId);
 
         try (var em = HibernateConfig.getEntityManagerFactoryForTest().createEntityManager()) {
             em.getTransaction().begin();

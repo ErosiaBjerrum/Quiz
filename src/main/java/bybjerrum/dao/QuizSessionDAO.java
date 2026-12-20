@@ -235,13 +235,6 @@ public class QuizSessionDAO {
         });
     }
 
-    public void releaseReplayRoom(int sessionId) {
-        emf.unwrap(SessionFactory.class).inTransaction(em -> {
-            QuizSession room = lockRoom(em, sessionId);
-            if (room != null) room.setReplayAvailable(false);
-        });
-    }
-
     public List<Long> previouslyPresentedQuestionIds(EntityManager em, QuizSession room) {
         if (room.getRoomSeriesId() == null) return List.of();
         return em.createQuery("""
@@ -255,13 +248,18 @@ public class QuizSessionDAO {
     }
 
     public QuizSession startMultiplayerRoom(int sessionId, Set<String> connectedTokens, RoomQuestionSelection selection) {
+        return startMultiplayerRoom(sessionId, connectedTokens, connectedTokens, selection);
+    }
+
+    public QuizSession startMultiplayerRoom(int sessionId, Set<String> connectedTokens, Set<String> retainedTokens,
+                                             RoomQuestionSelection selection) {
         return emf.unwrap(SessionFactory.class).fromTransaction(em -> {
             QuizSession room = lockRoom(em, sessionId);
             var players = ContestantQuizSessionDAO.getAllBySessionId(em, sessionId);
             var connected = players.stream().filter(player -> connectedTokens.contains(player.getParticipantToken())).toList();
             List<Question> questions = selection.select(em, room, connected);
             ContestantQuizSessionDAO.removeParticipants(em, players.stream()
-                    .filter(player -> !connectedTokens.contains(player.getParticipantToken())).toList());
+                    .filter(player -> !retainedTokens.contains(player.getParticipantToken())).toList());
             room.setQuestions(questions);
             room.setPhase(QuizPhase.QUESTION);
             questions.getFirst().getAnswers().size();

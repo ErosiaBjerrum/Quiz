@@ -504,8 +504,55 @@ public class QuizService {
         return participant;
     }
 
+    public record RoomPlayer(String token, int contestantId, String name) {}
+
+    public List<RoomPlayer> getRoomPlayers(int sessionId) {
+        return contestantQuizSessionDAO.getAllBySessionId(sessionId).stream()
+                .map(player -> new RoomPlayer(player.getParticipantToken(), player.getContestant().getId(),
+                        player.getContestant().getUsername()))
+                .sorted(Comparator.comparingInt(RoomPlayer::contestantId)).toList();
+    }
+
+    public void transferHost(int sessionId, String token) {
+        quizSessionDAO.withLockedRoomParticipants(sessionId, (room, players) -> {
+            requireMultiplayerRoom(room).setHostContestantId(findParticipant(players, token).getContestant().getId());
+            return null;
+        });
+    }
+
+    public void removeRoomPlayer(int sessionId, String token) {
+        var player = requireRoomParticipant(sessionId, token);
+        if (player.getQuizSession().getPhase() != QuizPhase.FINISHED) contestantQuizSessionDAO.delete(player);
+    }
+
+    public Long getRegisteredOption(int sessionId, String token) {
+        var player = requireRoomParticipant(sessionId, token);
+        if (!player.isAnsweredCurrentQuestion() || player.getSelectedAnswerId() == null) return null;
+        var session = getMultiplayerRoom(sessionId);
+        var question = session.getQuestions().get(session.getCurrentQuestionIndex());
+        return AnswerOptions.forRound(sessionId, session.getCurrentQuestionIndex(), question).entrySet().stream()
+                .filter(option -> option.getValue().getId().equals(player.getSelectedAnswerId()))
+                .map(Map.Entry::getKey).findFirst().orElseThrow();
+    }
+
+    public void finishRoomEarly(int sessionId, String token) {
+        quizSessionDAO.withLockedRoomParticipants(sessionId, (room, players) -> {
+            if (findParticipant(players, token).getContestant().getId() != room.getHostContestantId()) {
+                throw new ForbiddenResponse("Kun værten kan afslutte quizzen.");
+            }
+            markFinished(room);
+            room.setReplayAvailable(true);
+            return null;
+        });
+    }
+
     public QuizSession startMultiplayerQuiz(int sessionId, String participantToken, Set<String> connectedTokens) {
-        return quizSessionDAO.startMultiplayerRoom(sessionId, connectedTokens, (em, session, players) -> {
+        return startMultiplayerQuiz(sessionId, participantToken, connectedTokens, connectedTokens);
+    }
+
+    public QuizSession startMultiplayerQuiz(int sessionId, String participantToken, Set<String> connectedTokens,
+                                             Set<String> retainedTokens) {
+        return quizSessionDAO.startMultiplayerRoom(sessionId, connectedTokens, retainedTokens, (em, session, players) -> {
             if (session == null || session.getHostContestantId() == null) {
                 throw new NotFoundResponse("Quizrummet findes ikke.");
             }
@@ -555,33 +602,6 @@ public class QuizService {
         }
 
         return participation;
-    }
-
-    public enum LeaveOutcome {
-        PARTICIPANT_LEFT, NOT_ENOUGH_PLAYERS, HOST_LEFT, ALREADY_FINISHED
-    }
-
-    public LeaveOutcome leaveMultiplayerQuiz(int sessionId, String participantToken) {
-        ContestantQuizSession participant = getParticipant(sessionId, participantToken);
-        QuizSession session = getMultiplayerRoom(sessionId);
-
-        if (session.getPhase() == QuizPhase.FINISHED) {
-            if (participant.getContestant().getId() == session.getHostContestantId()) {
-                quizSessionDAO.releaseReplayRoom(sessionId);
-            }
-            return LeaveOutcome.ALREADY_FINISHED;
-        }
-        if (participant.getContestant().getId() == session.getHostContestantId()) {
-            finishMultiplayerQuiz(session);
-            return LeaveOutcome.HOST_LEFT;
-        }
-
-        contestantQuizSessionDAO.delete(participant);
-        if (session.getPhase() != QuizPhase.LOBBY && contestantQuizSessionDAO.getAllBySessionId(sessionId).size() < MIN_PLAYERS) {
-            finishMultiplayerQuiz(session);
-            return LeaveOutcome.NOT_ENOUGH_PLAYERS;
-        }
-        return LeaveOutcome.PARTICIPANT_LEFT;
     }
 
     public void submitMultiplayerAnswer(
@@ -639,8 +659,15 @@ public class QuizService {
     }
 
     public boolean haveAllParticipantsAnswered(int sessionId) {
+        return haveAllParticipantsAnswered(sessionId, null);
+    }
+
+    public boolean haveAllParticipantsAnswered(int sessionId, Set<String> activeTokens) {
         List<ContestantQuizSession> participants =
                 contestantQuizSessionDAO.getAllBySessionId(sessionId);
+
+        if (activeTokens != null) participants = participants.stream()
+                .filter(participant -> activeTokens.contains(participant.getParticipantToken())).toList();
 
         if (participants.isEmpty()) {
             return false;
@@ -714,7 +741,12 @@ public class QuizService {
     }
 
     public List<Standing> getMultiplayerStandings(int sessionId) {
+        return getMultiplayerStandings(sessionId, Set.of());
+    }
+
+    public List<Standing> getMultiplayerStandings(int sessionId, Set<String> excludedTokens) {
         var players = contestantQuizSessionDAO.getAllBySessionId(sessionId).stream()
+                .filter(player -> !excludedTokens.contains(player.getParticipantToken()))
                 .sorted(Comparator.comparingInt(ContestantQuizSession::getScore).reversed()
                         .thenComparing(player -> player.getContestant().getUsername()))
                 .toList();
@@ -774,11 +806,6 @@ public class QuizService {
         Question question = session.getQuestions().get(session.getCurrentQuestionIndex());
         question.getAnswers().size();
         return question;
-    }
-
-    private void finishMultiplayerQuiz(QuizSession session) {
-        markFinished(session);
-        quizSessionDAO.update(session);
     }
 
     private void markFinished(QuizSession session) {

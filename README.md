@@ -152,7 +152,7 @@ The room join response contains `sessionId`, `roomCode` and `participantToken`. 
 
 The three setup endpoints (`POST /quizzes`, `POST /quizzes/rooms` and `POST /quizzes/rooms/join`) return JSON for rejected requests, with `status`, `code` and `msg`. Clients can use the stable codes `INVALID_REQUEST`, `NOT_ENOUGH_QUESTIONS`, `INVALID_PLAYER_NAME`, `ROOM_NOT_FOUND`, `ROOM_ALREADY_STARTED`, `PLAYER_NAME_TAKEN`, `ACCOUNT_ALREADY_IN_ROOM` and `ROOM_FULL` to choose their own error messages. If all four-digit codes are reserved by active rooms, room creation returns HTTP 503 with `NO_ROOM_CODE_AVAILABLE`. Reassigning a finished room's code preserves its session, players and scores.
 
-The backend binds signed-in players to the account authenticated by the access token. A registered account may occupy one place per quiz session, including the host's place. An existing participation returns HTTP 409 with `ACCOUNT_ALREADY_IN_ROOM`. WebSocket admission rechecks that rule and closes a rejected duplicate socket with status 1008 and reason `ACCOUNT_ALREADY_IN_ROOM`. A join ticket expires after 30 seconds. A player who leaves the lobby can request a new ticket while the room is still open. Once the host starts the countdown, the room no longer admits or readmits connections.
+The backend binds signed-in players to the account authenticated by the access token. A registered account may occupy one place per quiz session, including the host's place. A new admission for an existing account returns HTTP 409 with `ACCOUNT_ALREADY_IN_ROOM`. A join ticket expires after 30 seconds. Once the host starts the countdown, the room stops admitting new players. Previously admitted players authenticate with the original participant token during their reconnect grace period. A valid replacement connection closes the previous socket with code 4001 and reason `CONNECTION_REPLACED`.
 
 Every server message is a JSON object with `type` and `data`:
 
@@ -163,16 +163,18 @@ Every server message is a JSON object with `type` and `data`:
 | Type | Data |
 |---|---|
 | `READY`, `PARTICIPANTS_UPDATED` | `participants` with the host first, and `canStart` for the room |
+| `STATE` | Own current `room` credentials, game `type` and `data`, and `presence`. The snapshot includes the original question deadline and own registered option where applicable. |
+| `PRESENCE` | Own host status, server time, host reconnect deadline where applicable, disconnected names for the host, host change and available continuation choices |
 | `CLOCK`, `COUNTDOWN` | `serverTime` in Unix milliseconds, or `seconds` remaining, respectively |
 | `QUESTION` | `question` (including `basePoints`), `progress: { current, total }`, `serverTime` and `deadline` in Unix milliseconds |
-| `ANSWER_RECEIVED` | Empty data. Only the player who sent the accepted answer receives this event |
+| `ANSWER_RECEIVED` | `answerId` of the accepted answer. Only the player who sent the accepted answer receives this event |
 | `FEEDBACK` | `correctAnswerId`, the player's own `correct` flag, and `nextAction` (`NEXT_QUESTION`, `SHOW_LEADERBOARD` or `SHOW_RESULT`). Sent after the question ends |
 | `LEADERBOARD` | `progress` and ranked `rows` |
 | `QUIZ_FINISHED` | Ranked `rows` |
-| `HOST_LEFT`, `NOT_ENOUGH_PLAYERS` | Empty data |
+| `LEFT` | Acknowledgement of explicit departure |
 | `ERROR` | `message` explaining why a command was rejected |
 
-Client commands remain plain text. Use `CLOCK` to synchronize time, `START` to start the countdown, `ANSWER:<answerId>` to answer, `NEXT` from feedback and `CONTINUE` from the leaderboard. The server restricts `START`, `NEXT` and `CONTINUE` to the host and enforces the current game phase. To leave, close the WebSocket. The server applies the same departure rules for an intentional close or a lost connection.
+Client commands remain plain text. Use `SYNC` to obtain the authoritative snapshot and synchronize time, `START` to start the countdown, `ANSWER:<answerId>` to answer, `NEXT` from feedback and `CONTINUE` from the leaderboard. The server validates the host role and game phase. `LEAVE` explicitly ends a participation. A lost socket instead reserves the participation for 60 seconds after detection. The active round retains its original deadline. If the host's grace period expires or the host explicitly leaves, the earliest joined connected player automatically becomes host, regardless of earlier host roles. A former host can return as a regular player after the transfer while the quiz is active. A sole remaining player can send `SOLO_CONTINUE` or `SOLO_END`. `SESSION_ACK` confirms that the client has received the current participation credentials after a replay transition.
 
 The host can open the leaderboard after every fifth question before the last one. After the last question, the host opens the final result. The server sends standings when the respective screen opens. Each row has `name`, `score` and `rank`. Equal scores share a rank, for example 1, 2, 2, 3.
 
@@ -338,7 +340,7 @@ History writes and new participations require a shared lock on a live account. D
 
 ### Room cleanup and shutdown
 
-A new lobby allows 30 seconds for its host to authenticate over WebSocket. A join ticket admits a guest only while the host has an open connection. The existing quiz scheduler checks expired lobbies and retries failed room closures every five seconds. Expiration and retry close the room and clear its code. The backend closes unfinished multiplayer rooms before it starts accepting traffic. These rules assume one backend instance per database. Stop the old backend before starting its replacement.
+A new lobby allows 30 seconds for its host to authenticate over WebSocket. A join ticket admits a guest only while the host has an open connection. Established sockets receive pings every five seconds and are checked every two seconds for 15 seconds of incoming inactivity. The scheduler checks reconnect deadlines every second, and checks expired initial lobbies and failed closures every five seconds. Rooms without active or reserved participations are closed. Active reconnect state is held in server memory and is cleared when the room closes. The backend closes unfinished multiplayer rooms before it starts accepting traffic. These rules assume one backend instance per database. Stop the old backend before starting its replacement.
 
 Room closure preserves participation records, scores and question history. When a guest leaves or quiz start removes a disconnected participation, the same transaction deletes its contestant row if no participation or host relation references it. A separate [cleanup script](docs/prune-unreferenced-contestants.sql) is available for pre-existing orphaned rows. Rehearse it on an isolated copy with a backup and stop all writers before a separately approved maintenance run. Application startup does not run that script.
 

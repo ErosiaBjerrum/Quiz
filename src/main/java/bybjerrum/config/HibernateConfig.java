@@ -59,6 +59,7 @@ public class HibernateConfig {
         configuration.addAnnotatedClass(QuestionImage.class);
         configuration.addAnnotatedClass(Answer.class);
         configuration.addAnnotatedClass(Category.class);
+        configuration.addAnnotatedClass(CategoryIcon.class);
         configuration.addAnnotatedClass(Contestant.class);
         configuration.addAnnotatedClass(QuizSession.class);
         configuration.addAnnotatedClass(ContestantQuizSession.class);

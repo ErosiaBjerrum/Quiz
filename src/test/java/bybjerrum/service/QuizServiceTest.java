@@ -3,6 +3,7 @@ package bybjerrum.service;
 import bybjerrum.config.HibernateConfig;
 import bybjerrum.dao.*;
 import bybjerrum.dto.QuizAnswerResponseDTO;
+import bybjerrum.dto.StartQuizRequestDTO;
 import bybjerrum.entity.*;
 import bybjerrum.mapper.AnswerOptions;
 import io.javalin.http.HttpResponseException;
@@ -88,6 +89,52 @@ class QuizServiceTest {
         assertNull(current.getUser());
         assertEquals(8, old.getScore());
         assertEquals(0, current.getScore());
+    }
+
+    @Test
+    void inactiveCategoryBlocksUnstartedRoomAndReplayConfiguration() {
+        var emf = HibernateConfig.getEntityManagerFactoryForTest();
+        var category = new CategoryDAO(emf).getByName("Geografi");
+        var database = emf.unwrap(SessionFactory.class);
+        var host = quizService.createMultiplayerRoomWithFilters("Vært", 5, List.of(Difficulty.EASY),
+                List.of(category), ScoringMode.CLASSIC);
+        int id = host.getQuizSession().getId();
+        var guest = quizService.joinMultiplayerRoom(id, "Gæst", UUID.randomUUID().toString());
+        var connected = Set.of(host.getParticipantToken(), guest.getParticipantToken());
+
+        database.inTransaction(em -> em.find(Category.class, category.getId()).setActive(false));
+        var startError = assertThrows(HttpResponseException.class,
+                () -> quizService.startMultiplayerQuiz(id, host.getParticipantToken(), connected));
+        assertEquals(400, startError.getStatus());
+        assertEquals(QuizPhase.LOBBY, quizSessionDAO.getById(id).getPhase());
+
+        database.inTransaction(em -> em.find(Category.class, category.getId()).setActive(true));
+        assertEquals(QuizPhase.QUESTION,
+                quizService.startMultiplayerQuiz(id, host.getParticipantToken(), connected).getPhase());
+        database.inTransaction(em -> {
+            var completed = em.find(QuizSession.class, id);
+            completed.setPhase(QuizPhase.FINISHED);
+            completed.setFinished(true);
+            completed.setReplayAvailable(true);
+            em.find(Category.class, category.getId()).setActive(false);
+        });
+        var replay = quizService.replayRoom(id, host.getParticipantToken(), connected);
+        String newToken = replay.players().get(host.getParticipantToken()).participantToken();
+        var request = new StartQuizRequestDTO();
+        request.setNumberOfQuestions(5);
+        request.setDifficulties(List.of(Difficulty.EASY));
+        request.setCategoryIds(List.of(category.getId()));
+        var previewError = assertThrows(HttpResponseException.class,
+                () -> quizService.previewReplay(replay.sessionId(), newToken, request));
+        assertEquals(400, previewError.getStatus());
+        var configurationError = assertThrows(HttpResponseException.class,
+                () -> quizService.configureReplay(replay.sessionId(), newToken, request));
+        assertEquals(400, configurationError.getStatus());
+
+        database.inTransaction(em -> em.find(Category.class, category.getId()).setActive(true));
+        assertTrue(quizService.previewReplay(replay.sessionId(), newToken, request).enoughQuestions());
+        quizService.configureReplay(replay.sessionId(), newToken, request);
+        assertEquals(5, quizSessionDAO.getById(replay.sessionId()).getNumberOfQuestions());
     }
 
     @Test

@@ -2,12 +2,14 @@ package bybjerrum.config;
 
 import bybjerrum.controller.QuestionController;
 import bybjerrum.controller.QuestionAdminController;
+import bybjerrum.controller.CategoryAdminController;
 import bybjerrum.controller.QuizWebSocketController;
 import bybjerrum.dao.CategoryDAO;
 import bybjerrum.dao.QuestionDAO;
 import bybjerrum.dao.QuestionHistoryDAO;
 import bybjerrum.routes.QuestionRoutes;
 import bybjerrum.service.QuestionAdminService;
+import bybjerrum.service.CategoryAdminService;
 import bybjerrum.service.QuestionPresentationService;
 import bybjerrum.service.PersonalizedQuestionSelection;
 import bybjerrum.controller.QuizController;
@@ -67,8 +69,9 @@ public class ApplicationConfig {
         var google = new GoogleLogin(clock, googleVerifier);
         SecurityController securityController = new SecurityController(userDAO, sessions, google, clock, deployed);
         CategoryDAO categoryDAO = new CategoryDAO(emf);
+        var categoryAdministration = new CategoryAdminService(emf);
         CategoryController categoryController =
-                new CategoryController(categoryDAO);
+                new CategoryController(categoryDAO, categoryAdministration);
 
         CategoryRoutes categoryRoutes =
                 new CategoryRoutes(categoryController);
@@ -91,7 +94,8 @@ public class ApplicationConfig {
                 new QuizController(quizService, categoryDAO, sessions);
 
         var questionRoutes = new QuestionRoutes(new QuestionController(questionDAO));
-        var administration = new QuestionAdminController(sessions, new QuestionAdminService(emf), categoryDAO);
+        var administration = new QuestionAdminController(sessions, new QuestionAdminService(emf));
+        var categoryAdminController = new CategoryAdminController(categoryDAO, categoryAdministration);
 
         QuizWebSocketController webSocketController =
                 new QuizWebSocketController(quizService, securityController.allowedOrigins());
@@ -125,6 +129,7 @@ public class ApplicationConfig {
 
             config.routes.beforeMatched("/admin/*", administration::requireAdmin);
             config.routes.apiBuilder(administration.routes());
+            config.routes.apiBuilder(categoryAdminController.routes());
             config.routes.apiBuilder(questionRoutes.getRoutes());
             config.routes.apiBuilder(categoryRoutes.getRoutes());
             config.routes.ws("/ws/quiz/{sessionId}", webSocketController::register);

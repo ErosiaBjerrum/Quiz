@@ -11,6 +11,7 @@ import io.javalin.Javalin;
 import io.restassured.http.ContentType;
 import io.restassured.specification.RequestSpecification;
 import jakarta.persistence.EntityManagerFactory;
+import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.*;
 
 import java.util.ArrayList;
@@ -93,6 +94,61 @@ class QuizControllerTest {
         for (String path : List.of("/", "/index.html", "/style.css", "/script.js")) {
             given().port(app.port()).get(path).then().statusCode(404);
         }
+    }
+
+    @Test
+    void inactiveCategoriesAreExcludedFromNewQuizzesAndCataloguesButPreserveExistingQuestions() {
+        var emf = HibernateConfig.getEntityManagerFactoryForTest();
+        var category = new CategoryDAO(emf).create(new Category("Historie"));
+        var questions = new QuestionDAO(emf);
+        for (int i = 1; i <= 5; i++) {
+            Question question = new Question("Historiespørgsmål " + i, Difficulty.EASY, category, new ArrayList<>());
+            question.getAnswers().add(new Answer("Korrekt", true, question));
+            question.getAnswers().add(new Answer("Forkert", false, question));
+            questions.create(question);
+        }
+
+        var categorySettings = Map.of("username", "Testspiller", "numberOfQuestions", 5,
+                "categoryIds", List.of(category.getId()));
+        var existing = given().port(app.port()).contentType(ContentType.JSON).body(categorySettings)
+                .post("/quizzes").then().statusCode(201)
+                .body("round.question.categoryIconKey", equalTo("history")).extract().jsonPath();
+        var access = new QuizAccess(existing.getInt("sessionId"), existing.getString("participantToken"));
+
+        var database = emf.unwrap(SessionFactory.class);
+        database.inTransaction(em -> {
+            var stored = em.find(Category.class, category.getId());
+            stored.setName("Verdenshistorie");
+            stored.setActive(false);
+        });
+        given().port(app.port()).get("/categories").then().statusCode(200)
+                .body("name", not(hasItem("Verdenshistorie")))
+                .body("iconKey", contains("geography"));
+        given().port(app.port()).get("/questions").then().statusCode(200)
+                .body("size()", equalTo(5)).body("category", everyItem(equalTo("Geografi")))
+                .body("categoryIconKey", everyItem(equalTo("geography")));
+        for (String route : List.of("/quizzes", "/quizzes/rooms")) {
+            given().port(app.port()).contentType(ContentType.JSON).body(categorySettings)
+                    .post(route).then().statusCode(400);
+            given().port(app.port()).contentType(ContentType.JSON)
+                    .body(Map.of("username", "Testspiller", "numberOfQuestions", 10, "difficulties", List.of("EASY")))
+                    .post(route).then().statusCode(400).body("code", equalTo("NOT_ENOUGH_QUESTIONS"));
+        }
+        given().port(app.port()).contentType(ContentType.JSON)
+                .body(Map.of("username", "Testspiller", "numberOfQuestions", 5, "difficulties", List.of("EASY")))
+                .post("/quizzes").then().statusCode(201).body("round.question.category", equalTo("Geografi"));
+
+        quizRequest(access).get(access.path("question")).then().statusCode(200)
+                .body("question.category", equalTo("Verdenshistorie"))
+                .body("question.categoryIconKey", equalTo("history"));
+
+        database.inTransaction(em -> em.find(Category.class, category.getId()).setActive(true));
+        given().port(app.port()).get("/categories").then().statusCode(200)
+                .body("find { it.name == 'Verdenshistorie' }.iconKey", equalTo("history"));
+        given().port(app.port()).get("/questions").then().statusCode(200)
+                .body("size()", equalTo(10)).body("findAll { it.category == 'Verdenshistorie' }.categoryIconKey", everyItem(equalTo("history")));
+        given().port(app.port()).contentType(ContentType.JSON).body(categorySettings)
+                .post("/quizzes").then().statusCode(201).body("round.question.categoryIconKey", equalTo("history"));
     }
 
     @Test
@@ -256,7 +312,7 @@ class QuizControllerTest {
                 .then()
                 .statusCode(400)
                 .body("msg", equalTo(
-                        "Number of questions must be 5, 10, 15 or 20"
+                        "Number of questions must be 5, 10, 15, 20, 30 or 50"
                 ));
     }
 

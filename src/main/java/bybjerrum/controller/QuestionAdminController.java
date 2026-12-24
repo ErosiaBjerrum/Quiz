@@ -2,7 +2,6 @@
 package bybjerrum.controller;
 
 import bybjerrum.dao.QuestionAdminDAO.Filter;
-import bybjerrum.dao.CategoryDAO;
 import bybjerrum.entity.Difficulty;
 import bybjerrum.entity.Role;
 import bybjerrum.security.AuthSessions;
@@ -35,7 +34,6 @@ public class QuestionAdminController {
     }
     private final AuthSessions sessions;
     private final QuestionAdminService bank;
-    private final CategoryDAO categories;
 
     public void requireAdmin(Context ctx) {
         ctx.header("Cache-Control", "no-store");
@@ -47,8 +45,7 @@ public class QuestionAdminController {
     public EndpointGroup routes() {
         return () -> path("admin", () -> {
             get("questions", this::list);
-            get("categories", ctx -> ctx.json(categories.getAll()));
-            post("categories", ctx -> ctx.status(201).json(bank.createCategory(read(ctx))));
+            get("questions/overview", ctx -> ctx.json(bank.overview()));
             post("questions", ctx -> ctx.status(201).json(bank.save(null, read(ctx, MAX_QUESTION_BYTES))));
             put("questions/{id}", ctx -> ctx.json(bank.save(questionId(ctx), read(ctx, MAX_QUESTION_BYTES))));
             post("images/optimize", ctx -> {
@@ -68,12 +65,18 @@ public class QuestionAdminController {
                 if (!active.isBoolean()) throw new IllegalArgumentException("Vælg aktiv eller inaktiv.");
                 ctx.json(bank.setActive(questionId(ctx), active.booleanValue()));
             });
+            patch("questions/active", ctx -> ctx.json(Map.of("updated", bank.setActiveBatch(read(ctx)))));
+            patch("questions/active/filtered", ctx -> ctx.json(Map.of("updated", bank.setActiveForFilter(filter(ctx), read(ctx)))));
             post("questions/import/preview", ctx -> ctx.json(bank.preview(read(ctx))));
             post("questions/import", ctx -> ctx.status(201).json(Map.of("imported", bank.importBatch(read(ctx)))));
         });
     }
 
     private void list(Context ctx) {
+        ctx.json(bank.list(filter(ctx)));
+    }
+
+    private static Filter filter(Context ctx) {
         String text = ctx.queryParamAsClass("q", String.class).getOrDefault("");
         if (text.length() > 255) throw new IllegalArgumentException("Søgningen må højst være 255 tegn.");
         int size = ctx.queryParamAsClass("pageSize", Integer.class).getOrDefault(25);
@@ -87,11 +90,11 @@ public class QuestionAdminController {
         if (!order.equals("oldest") && !order.equals("newest")) {
             throw new IllegalArgumentException("Ugyldig sortering.");
         }
-        ctx.json(bank.list(new Filter(QuestionAdminService.key(text),
+        return new Filter(QuestionAdminService.key(text),
                 ctx.queryParam("categoryId") == null ? null : ctx.queryParamAsClass("categoryId", Long.class).get(),
                 ctx.queryParam("difficulty") == null ? null : ctx.queryParamAsClass("difficulty", Difficulty.class).get(),
                 toggle(ctx.queryParam("hasImage")), toggle(ctx.queryParam("active")), order.equals("oldest"),
-                page, size)));
+                page, size);
     }
 
     private static Boolean toggle(String value) {
@@ -105,7 +108,7 @@ public class QuestionAdminController {
         return ctx.pathParamAsClass("id", Long.class).check(id -> id > 0, "Ugyldigt spørgsmåls-id.").get();
     }
 
-    private static JsonNode read(Context ctx) {
+    static JsonNode read(Context ctx) {
         return read(ctx, MAX_REQUEST_BYTES);
     }
 
@@ -119,7 +122,7 @@ public class QuestionAdminController {
         throw new IllegalArgumentException("Angiv en JSON-fil eller et JSON-objekt.");
     }
 
-    private static byte[] readBytes(Context ctx, int limit) throws IOException {
+    static byte[] readBytes(Context ctx, int limit) throws IOException {
         byte[] body = ctx.bodyInputStream().readNBytes(limit + 1);
         if (body.length > limit) {
             throw new HttpResponseException(413, "Forespørgslen må højst fylde " + (limit / 1024 / 1024)

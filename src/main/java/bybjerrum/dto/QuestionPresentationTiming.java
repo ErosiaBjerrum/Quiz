@@ -16,11 +16,9 @@ public record QuestionPresentationTiming(long difficultyOffset, long questionOff
             case HARD -> "Svær";
             case VERY_HARD -> "Meget svær";
         };
-        long difficultyOffset = question.getCategory() == null ? 0
-                : characterCount(question.getCategory()) * METADATA_CHARACTER_MS + ELEMENT_PAUSE_MS;
-        long questionOffset = difficultyOffset + characterCount(difficultyLabel) * METADATA_CHARACTER_MS + ELEMENT_PAUSE_MS;
+        long questionOffset = characterCount(difficultyLabel) * METADATA_CHARACTER_MS + ELEMENT_PAUSE_MS;
         long duration = questionOffset + characterCount(question.getText()) * QUESTION_CHARACTER_MS + ANSWER_PAUSE_MS;
-        return new QuestionPresentationTiming(difficultyOffset, questionOffset, duration,
+        return new QuestionPresentationTiming(0, questionOffset, duration,
                 METADATA_CHARACTER_MS, QUESTION_CHARACTER_MS, difficultyLabel);
     }
 

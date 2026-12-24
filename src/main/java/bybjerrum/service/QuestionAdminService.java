@@ -1,6 +1,8 @@
 package bybjerrum.service;
 
 import bybjerrum.dao.QuestionAdminDAO;
+import bybjerrum.dto.AdminOverviewResponse;
+import bybjerrum.dto.AdminOverviewResponse.CategoryStatistics;
 import bybjerrum.entity.Answer;
 import bybjerrum.entity.Category;
 import bybjerrum.entity.Difficulty;
@@ -16,8 +18,10 @@ import org.hibernate.SessionFactory;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -27,7 +31,7 @@ import java.util.regex.Pattern;
 
 public class QuestionAdminService {
     public static final int MAX_IMPORT_ROWS = 500;
-    private static final long QUESTION_BANK_WRITE_LOCK = 101_041_020L;
+    private static final int MAX_ACTIVE_BATCH_ROWS = 100;
     private static final Pattern WHITESPACE = Pattern.compile("\\s+", Pattern.UNICODE_CHARACTER_CLASS);
     private final SessionFactory database;
     private final QuestionAdminDAO questions = new QuestionAdminDAO();
@@ -53,16 +57,27 @@ public class QuestionAdminService {
         });
     }
 
-    public Category createCategory(JsonNode body) {
-        String name = requiredText(body.path("name"), "Kategorinavn", 100);
-        return write(em -> {
-            if (categories(em).stream().anyMatch(category -> key(category.getName()).equals(key(name)))) {
-                throw new ConflictResponse("Kategorien »" + name + "« findes allerede.",
-                        Map.of("code", "DUPLICATE_CATEGORY"));
+    public AdminOverviewResponse overview() {
+        return database.fromSession(em -> {
+            var totals = questions.activeDifficultyCounts(em);
+            var byCategory = new HashMap<Long, Map<Difficulty, Long>>();
+            for (var total : totals) {
+                if (total.categoryId() != null && total.difficulty() != null) {
+                    byCategory.computeIfAbsent(total.categoryId(), id -> new EnumMap<>(Difficulty.class))
+                            .put(total.difficulty(), total.count());
+                }
             }
-            Category category = new Category(name);
-            em.persist(category);
-            return category;
+            var categories = em.createQuery("SELECT c FROM Category c ORDER BY c.name", Category.class)
+                    .getResultList().stream().map(category -> {
+                        Map<Difficulty, Long> counts = new EnumMap<>(Difficulty.class);
+                        for (var difficulty : Difficulty.values()) counts.put(difficulty, 0L);
+                        counts.putAll(byCategory.getOrDefault(category.getId(), Map.of()));
+                        return new CategoryStatistics(category.getId(), category.getName(), counts, category.getIconKey());
+                    }).toList();
+            return new AdminOverviewResponse(
+                    totals.stream().mapToLong(QuestionAdminDAO.DifficultyCount::count).sum(),
+                    totals.stream().mapToLong(QuestionAdminDAO.DifficultyCount::withImage).sum(),
+                    categories, questions.recentQuestions(em));
         });
     }
 
@@ -102,11 +117,48 @@ public class QuestionAdminService {
     }
 
     public Row setActive(long id, boolean active) {
+        return write(em -> row(setActive(em, id, active)));
+    }
+
+    public int setActiveBatch(JsonNode body) {
+        JsonNode ids = body.path("ids");
+        JsonNode active = body.path("active");
+        if (!active.isBoolean()) throw new IllegalArgumentException("Vælg aktiv eller inaktiv.");
+        if (!ids.isArray() || ids.isEmpty() || ids.size() > MAX_ACTIVE_BATCH_ROWS) {
+            throw new IllegalArgumentException("Vælg 1–100 spørgsmål.");
+        }
+        Set<Long> selected = new LinkedHashSet<>();
+        for (JsonNode id : ids) {
+            if (!id.isIntegralNumber() || !id.canConvertToLong() || id.longValue() <= 0 || !selected.add(id.longValue())) {
+                throw new IllegalArgumentException("Angiv gyldige, unikke spørgsmåls-id'er.");
+            }
+        }
         return write(em -> {
-            Question question = current(em, id);
-            question.setActive(active);
-            return row(question);
+            selected.forEach(id -> setActive(em, id, active.booleanValue()));
+            return selected.size();
         });
+    }
+
+    public int setActiveForFilter(QuestionAdminDAO.Filter filter, JsonNode body) {
+        JsonNode active = body.path("active");
+        JsonNode expectedCount = body.path("expectedCount");
+        if (!active.isBoolean()) throw new IllegalArgumentException("Vælg aktiv eller inaktiv.");
+        if (!expectedCount.isIntegralNumber() || !expectedCount.canConvertToInt() || expectedCount.intValue() <= 0) {
+            throw new IllegalArgumentException("Angiv antallet af markerede spørgsmål.");
+        }
+        return write(em -> {
+            int updated = questions.setActiveForFilter(em, filter, active.booleanValue());
+            if (updated != expectedCount.intValue()) {
+                throw new ConflictResponse("Antallet af spørgsmål er ændret. Vælg spørgsmålene igen.");
+            }
+            return updated;
+        });
+    }
+
+    private static Question setActive(EntityManager em, long id, boolean active) {
+        Question question = current(em, id);
+        question.setActive(active);
+        return question;
     }
 
     public List<PreviewRow> preview(JsonNode batch) {
@@ -161,12 +213,7 @@ public class QuestionAdminService {
     }
 
     private <T> T write(Function<EntityManager, T> operation) {
-        return database.fromTransaction(em -> {
-            // Serialize catalogue writes, including duplicate checks, across requests and JVMs.
-            em.createNativeQuery("SELECT 1 FROM pg_advisory_xact_lock(:key)", Integer.class)
-                    .setParameter("key", QUESTION_BANK_WRITE_LOCK).getSingleResult();
-            return operation.apply(em);
-        });
+        return CatalogueWrite.execute(database, operation);
     }
 
     private static Question current(EntityManager em, long id) {
@@ -226,7 +273,7 @@ public class QuestionAdminService {
         return categories.stream().filter(category -> key(category.getName()).equals(name)).findFirst().orElse(null);
     }
 
-    private static String requiredText(JsonNode value, String field, int maxLength) {
+    static String requiredText(JsonNode value, String field, int maxLength) {
         String text = value.isTextual() ? clean(value.textValue()) : "";
         if (text.isEmpty()) throw new IllegalArgumentException(field + " skal udfyldes.");
         if (text.length() > maxLength || text.codePoints().anyMatch(Character::isISOControl)) {

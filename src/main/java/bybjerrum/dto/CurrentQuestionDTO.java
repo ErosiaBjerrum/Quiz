@@ -20,4 +20,6 @@ public class CurrentQuestionDTO {
     private List<AnswerResponseDTO> answers;
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private String imagePath;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String categoryIconKey;
 }

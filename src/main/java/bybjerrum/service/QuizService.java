@@ -85,6 +85,9 @@ public class QuizService {
     private QuizSession sessionWithSettings(String username, int numberOfQuestions,
                                             List<Difficulty> difficulties, List<Category> categories) {
         validateSettings(username, numberOfQuestions);
+        if (categories.stream().anyMatch(category -> !category.isActive())) {
+            throw new BadRequestResponse("En valgt kategori er ikke længere aktiv.");
+        }
         Difficulty difficulty = difficulties.size() == 1 ? difficulties.getFirst() : null;
         Category category = categories.size() == 1 ? categories.getFirst() : null;
         return new QuizSession(numberOfQuestions, difficulty, category);
@@ -104,10 +107,12 @@ public class QuizService {
         if (numberOfQuestions != 5 &&
                 numberOfQuestions != 10 &&
                 numberOfQuestions != 15 &&
-                numberOfQuestions != 20) {
+                numberOfQuestions != 20 &&
+                numberOfQuestions != 30 &&
+                numberOfQuestions != 50) {
 
             throw new BadRequestResponse(
-                    "Number of questions must be 5, 10, 15 or 20");
+                    "Number of questions must be 5, 10, 15, 20, 30 or 50");
         }
 
     }
@@ -420,7 +425,9 @@ public class QuizService {
         }
         var difficulties = request.getDifficulties().stream().distinct().toList();
         var categories = request.getCategoryIds().stream().distinct().map(id -> em.find(Category.class, id)).toList();
-        if (categories.stream().anyMatch(Objects::isNull)) throw new BadRequestResponse("Ugyldig kategori.");
+        if (categories.stream().anyMatch(category -> category == null || !category.isActive())) {
+            throw new BadRequestResponse("Ugyldig eller inaktiv kategori.");
+        }
         return new ReplayFilters(difficulties, categories);
     }
 
@@ -569,7 +576,8 @@ public class QuizService {
             // Older lobbies only stored their selected questions. Those are their known candidate pool.
             List<Question> candidates = session.getQuestions().isEmpty()
                     ? questionDAO.getQuestionsForFilters(em, session.getDifficultyFilters(), session.getCategoryFilters())
-                    : session.getQuestions();
+                    : session.getQuestions().stream()
+                            .filter(question -> question.getCategory() == null || question.getCategory().isActive()).toList();
             int amount = session.getNumberOfQuestions();
             requireQuestionCount(candidates.size(), amount, "Der er ikke længere nok spørgsmål til de valgte filtre.");
             var history = new RoomQuestionHistory(quizSessionDAO.previouslyPresentedQuestionIds(em, session));

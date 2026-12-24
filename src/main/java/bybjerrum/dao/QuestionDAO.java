@@ -33,7 +33,7 @@ public class QuestionDAO {
         try (EntityManager em = emf.createEntityManager()) {
             return new HashSet<>(
                     em.createQuery(
-                            "SELECT DISTINCT q FROM Question q JOIN FETCH q.category LEFT JOIN FETCH q.answers WHERE q.active AND NOT q.replaced",
+                            "SELECT DISTINCT q FROM Question q JOIN FETCH q.category LEFT JOIN FETCH q.answers WHERE q.active AND NOT q.replaced AND q.category.active",
                             Question.class
                     ).getResultList()
             );
@@ -67,7 +67,7 @@ public class QuestionDAO {
 
     private <T> TypedQuery<T> filteredQuery(EntityManager em, String select, Class<T> resultType,
                                             Collection<Difficulty> difficulties, Collection<Category> categories) {
-        String jpql = select + " WHERE q.difficulty IS NOT NULL AND q.active AND NOT q.replaced";
+        String jpql = select + " WHERE q.difficulty IS NOT NULL AND q.active AND NOT q.replaced AND q.category.active";
         if (!difficulties.isEmpty()) jpql += " AND q.difficulty IN :difficulties";
         if (!categories.isEmpty()) jpql += " AND q.category IN :categories";
         TypedQuery<T> query = em.createQuery(jpql, resultType);

@@ -15,4 +15,5 @@ public class QuestionResponseDTO {
     private Difficulty difficulty;
     private String category;
     private List<AnswerResponseDTO> answers;
+    private String categoryIconKey;
 }

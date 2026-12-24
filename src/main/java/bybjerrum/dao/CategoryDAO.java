@@ -28,7 +28,7 @@ public class CategoryDAO {
 
     public List<Category> getByIds(List<Long> ids) {
         try (EntityManager em = emf.createEntityManager()) {
-            return em.createQuery("SELECT c FROM Category c WHERE c.id IN :ids", Category.class)
+            return em.createQuery("SELECT c FROM Category c WHERE c.active AND c.id IN :ids", Category.class)
                     .setParameter("ids", ids)
                     .getResultList();
         }
@@ -53,6 +53,13 @@ public class CategoryDAO {
                     "SELECT c FROM Category c ORDER BY c.name",
                     Category.class
             ).getResultList();
+        }
+    }
+
+    public List<Category> getAllActive() {
+        try (EntityManager em = emf.createEntityManager()) {
+            return em.createQuery("SELECT c FROM Category c WHERE c.active ORDER BY c.name", Category.class)
+                    .getResultList();
         }
     }
 

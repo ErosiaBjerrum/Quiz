@@ -1,5 +1,6 @@
 package bybjerrum.dao;
 
+import bybjerrum.dto.AdminOverviewResponse.RecentQuestion;
 import bybjerrum.entity.Difficulty;
 import bybjerrum.entity.Question;
 import jakarta.persistence.EntityManager;
@@ -14,8 +15,10 @@ public class QuestionAdminDAO {
                          Boolean active, boolean oldestFirst, int page, int pageSize) {}
     public record Page(List<Question> questions, long matches, long total) {}
     public record TextEntry(Long id, String text) {}
+    public record DifficultyCount(Long categoryId, Difficulty difficulty, Long count, Long withImage) {}
+    private record Criteria(String where, Map<String, Object> parameters) {}
 
-    public Page findPage(EntityManager em, Filter filter) {
+    private Criteria criteria(Filter filter) {
         var where = new StringBuilder(" WHERE NOT q.replaced");
         Map<String, Object> parameters = new HashMap<>();
         if (!filter.search().isBlank()) {
@@ -37,11 +40,15 @@ public class QuestionAdminDAO {
             where.append(" AND q.active = :active");
             parameters.put("active", filter.active());
         }
+        return new Criteria(where.toString(), parameters);
+    }
 
+    public Page findPage(EntityManager em, Filter filter) {
+        var criteria = criteria(filter);
         String order = " ORDER BY coalesce(q.originalId, q.id)" + (filter.oldestFirst() ? " ASC" : " DESC");
-        var count = em.createQuery("SELECT count(q) FROM Question q" + where, Long.class);
-        var ids = em.createQuery("SELECT q.id FROM Question q" + where + order, Long.class);
-        parameters.forEach((name, value) -> {
+        var count = em.createQuery("SELECT count(q) FROM Question q" + criteria.where(), Long.class);
+        var ids = em.createQuery("SELECT q.id FROM Question q" + criteria.where() + order, Long.class);
+        criteria.parameters().forEach((name, value) -> {
             count.setParameter(name, value);
             ids.setParameter(name, value);
         });
@@ -63,9 +70,35 @@ public class QuestionAdminDAO {
         return new Page(ordered, matches, total);
     }
 
+    public int setActiveForFilter(EntityManager em, Filter filter, boolean active) {
+        var criteria = criteria(filter);
+        var update = em.createQuery("UPDATE Question q SET q.active = :newActive" + criteria.where());
+        update.setParameter("newActive", active);
+        criteria.parameters().forEach(update::setParameter);
+        return update.executeUpdate();
+    }
+
     public List<TextEntry> questionTexts(EntityManager em) {
         return em.createQuery("""
                 SELECT q.id, q.text FROM Question q WHERE NOT q.replaced AND q.text IS NOT NULL
                 """, TextEntry.class).getResultList();
+    }
+
+    public List<DifficultyCount> activeDifficultyCounts(EntityManager em) {
+        return em.createQuery("""
+                SELECT c.id, q.difficulty, count(q), count(q.imageId)
+                FROM Question q LEFT JOIN q.category c
+                WHERE q.active AND NOT q.replaced
+                GROUP BY c.id, q.difficulty
+                """, DifficultyCount.class).getResultList();
+    }
+
+    public List<RecentQuestion> recentQuestions(EntityManager em) {
+        return em.createQuery("""
+                SELECT coalesce(q.originalId, q.id), c.id, c.name, q.text, q.difficulty
+                FROM Question q LEFT JOIN q.category c
+                WHERE NOT q.replaced
+                ORDER BY coalesce(q.originalId, q.id) DESC
+                """, RecentQuestion.class).setMaxResults(6).getResultList();
     }
 }

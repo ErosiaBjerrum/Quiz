@@ -17,7 +17,8 @@ public class QuestionMapper {
                 question.getText(),
                 question.getDifficulty(),
                 question.getCategory().getName(),
-                shuffledOptions(question, 0, -1)
+                shuffledOptions(question, 0, -1),
+                question.getCategory().getIconKey()
         );
     }
 
@@ -29,7 +30,8 @@ public class QuestionMapper {
                 question.getCategory() == null ? null : question.getCategory().getName(),
                 question.getDifficulty().getBasePoints(),
                 shuffledOptions(question, sessionId, roundIndex),
-                imagePath(question)
+                imagePath(question),
+                question.getCategory() == null ? null : question.getCategory().getIconKey()
         );
     }
 

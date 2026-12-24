@@ -99,7 +99,8 @@ class QuestionControllerTest {
     void administrativeReadsAndWritesCheckCurrentRoleAndSession() {
         var actions = Map.of(
                 BANK, "GET", "/admin/categories", "GET", IMPORT, "POST", IMPORT + "/preview", "POST",
-                BANK + "/1", "PUT", BANK + "/1/difficulty", "PATCH", BANK + "/1/active", "PATCH");
+                BANK + "/1", "PUT", BANK + "/1/difficulty", "PATCH", BANK + "/1/active", "PATCH",
+                BANK + "/active", "PATCH", BANK + "/active/filtered", "PATCH", BANK + "/overview", "GET");
         actions.forEach((url, method) -> {
             client().request(method, url).then().statusCode(401);
             client(userToken).request(method, url).then().statusCode(403);
@@ -114,6 +115,44 @@ class QuestionControllerTest {
         database.inTransaction(em -> em.createNativeMutationQuery("UPDATE app_users SET role = 'USER' WHERE id = :id")
                 .setParameter("id", adminId).executeUpdate());
         admin().get(BANK).then().statusCode(403);
+    }
+
+    @Test
+    void overviewCountsOnlyActiveCurrentQuestionsAndIncludesEmptyCategoriesAndRecentQuestions() throws Exception {
+        int originalId = admin().get(BANK).then().statusCode(200).extract().path("rows[0].id");
+        int natureId = admin().body(Map.of("name", "Natur")).post("/admin/categories")
+                .then().statusCode(201).extract().path("id");
+        admin().body(Map.of("name", "Tom kategori")).post("/admin/categories").then().statusCode(201);
+
+        var pictured = draft("Spørgsmål med billede", "MEDIUM");
+        pictured.put("categoryId", natureId);
+        pictured.put("image", image("png"));
+        admin().body(pictured).post(BANK).then().statusCode(201);
+        var inactive = draft("Inaktivt spørgsmål", "HARD");
+        inactive.put("image", image("png"));
+        int inactiveId = admin().body(inactive).post(BANK).then().statusCode(201).extract().path("id");
+        admin().body(Map.of("active", false)).patch(BANK + "/" + inactiveId + "/active").then().statusCode(200);
+        admin().body(draft("Nyt let spørgsmål", "VERY_EASY")).post(BANK).then().statusCode(201);
+        admin().body(draft("Nyeste spørgsmål", "VERY_HARD")).post(BANK).then().statusCode(201);
+        admin().body(Map.of("direction", "up")).patch(BANK + "/" + originalId + "/difficulty").then().statusCode(200);
+
+        admin().get(BANK + "/overview").then().statusCode(200).header("Cache-Control", "no-store")
+                .body("activeQuestions", equalTo(4)).body("questionsWithImage", equalTo(1))
+                .body("categories.name", contains("Geografi", "Natur", "Tom kategori"))
+                .body("categories.iconKey", contains("geography", "nature", "default"))
+                .body("categories[0].counts", equalTo(Map.of("VERY_EASY", 1, "EASY", 0, "MEDIUM", 1, "HARD", 0, "VERY_HARD", 1)))
+                .body("categories[1].counts.MEDIUM", equalTo(1))
+                .body("categories[2].counts", equalTo(Map.of("VERY_EASY", 0, "EASY", 0, "MEDIUM", 0, "HARD", 0, "VERY_HARD", 0)))
+                .body("recentQuestions.question", contains("Nyeste spørgsmål", "Nyt let spørgsmål", "Inaktivt spørgsmål", "Spørgsmål med billede", "Hvad er Danmarks hovedstad?"))
+                .body("recentQuestions[2].questionId", equalTo(inactiveId))
+                .body("recentQuestions[3].categoryId", equalTo(natureId))
+                .body("recentQuestions[3].difficulty", equalTo("MEDIUM"));
+
+        admin().body(draft("Endnu et spørgsmål", "EASY")).post(BANK).then().statusCode(201);
+        admin().body(draft("Allerseneste spørgsmål", "EASY")).post(BANK).then().statusCode(201);
+        admin().get(BANK + "/overview").then().statusCode(200)
+                .body("recentQuestions.question", contains("Allerseneste spørgsmål", "Endnu et spørgsmål", "Nyeste spørgsmål",
+                        "Nyt let spørgsmål", "Inaktivt spørgsmål", "Spørgsmål med billede"));
     }
 
     @Test
@@ -169,6 +208,121 @@ class QuestionControllerTest {
         question.put("image", null);
         admin().body(question).put(BANK + "/" + newId).then().statusCode(200).body("imagePath", nullValue());
         admin().queryParam("hasImage", false).get(BANK).then().statusCode(200).body("matches", equalTo(2));
+    }
+
+    @Test
+    void batchActivationChangesOnlySelectedQuestionsAndPreservesCurrentQuizAndHistory() {
+        var questions = IntStream.rangeClosed(1, 5).mapToObj(i -> draft("Masseprøve " + i, "EASY")).toList();
+        admin().body(questions).post(IMPORT).then().statusCode(201);
+        var settings = Map.of("username", "Gæst", "numberOfQuestions", 5,
+                "categoryIds", List.of(categoryId), "difficulties", List.of("EASY"));
+        var started = client().body(settings).post("/quizzes").then().statusCode(201).extract();
+        int quiz = started.path("sessionId");
+        String participant = started.path("participantToken");
+        var round = client().header("X-Quiz-Token", participant).get("/quizzes/" + quiz + "/question")
+                .then().statusCode(200).extract();
+        int currentId = round.path("question.id");
+        String correctAnswer = ((String) round.path("question.text")).startsWith("Masseprøve") ? "Oslo" : "København";
+        Number answerId = round.path("question.answers.find { it.text == '" + correctAnswer + "' }.id");
+        var history = new QuestionHistoryDAO(database);
+        history.recordPresentation(new QuestionHistoryDAO.Presentation(quiz, adminId, 1, currentId), Instant.now());
+
+        List<Integer> ids = admin().get(BANK).then().statusCode(200).extract().jsonPath().getList("rows.id", Integer.class);
+        int untouched = ids.stream().filter(id -> id != currentId).findFirst().orElseThrow();
+        var selected = ids.stream().filter(id -> id != untouched).toList();
+        admin().body(Map.of("ids", selected, "active", false)).patch(BANK + "/active").then()
+                .statusCode(200).body("updated", equalTo(5));
+        admin().queryParam("active", false).get(BANK).then().statusCode(200)
+                .body("total", equalTo(6)).body("matches", equalTo(5))
+                .body("rows.id", containsInAnyOrder(selected.toArray()));
+        admin().queryParam("active", true).get(BANK).then().statusCode(200)
+                .body("rows.id", contains(untouched));
+        client().get("/questions").then().statusCode(200).body("size()", equalTo(1));
+        client().body(settings).post("/quizzes").then().statusCode(400).body("code", equalTo("NOT_ENOUGH_QUESTIONS"));
+        client().header("X-Quiz-Token", participant).body(Map.of("answerId", answerId.longValue()))
+                .post("/quizzes/" + quiz + "/answer").then().statusCode(200)
+                .body("correct", equalTo(true)).body("pointsEarned", equalTo(2));
+        var entries = history.findForSelection(Set.of(adminId), Set.of((long) currentId));
+        assertEquals(1, entries.size());
+        assertEquals(1L, entries.getFirst().viewCount());
+
+        admin().body(Map.of("ids", selected, "active", true)).patch(BANK + "/active").then()
+                .statusCode(200).body("updated", equalTo(5));
+        admin().queryParam("active", false).get(BANK).then().statusCode(200).body("matches", equalTo(0));
+        client().body(settings).post("/quizzes").then().statusCode(201);
+    }
+
+    @Test
+    void batchActivationRejectsInvalidIdsAndRollsBackOnMissingOrReplacedQuestions() {
+        int first = admin().get(BANK).then().statusCode(200).extract().path("rows[0].id");
+        int second = admin().body(draft("Andet masseprøvespørgsmål", "EASY")).post(BANK)
+                .then().statusCode(201).extract().path("id");
+        int updated = admin().body(Map.of("direction", "up")).patch(BANK + "/" + second + "/difficulty")
+                .then().statusCode(200).extract().path("id");
+
+        for (var invalid : List.of(List.of(), List.of(first, first), List.of(-1), List.of("1"), List.of(1.5),
+                IntStream.rangeClosed(1, 101).boxed().toList())) {
+            admin().body(Map.of("ids", invalid, "active", false)).patch(BANK + "/active").then().statusCode(400);
+        }
+        admin().body(Map.of("ids", List.of(first), "active", "false")).patch(BANK + "/active").then().statusCode(400);
+        admin().body(Map.of("ids", List.of(first, Long.MAX_VALUE), "active", false)).patch(BANK + "/active")
+                .then().statusCode(404);
+        admin().body(Map.of("ids", List.of(first, second), "active", false)).patch(BANK + "/active")
+                .then().statusCode(409);
+        admin().queryParam("active", true).get(BANK).then().statusCode(200)
+                .body("rows.id", containsInAnyOrder(first, updated));
+        admin().queryParam("active", false).get(BANK).then().statusCode(200).body("matches", equalTo(0));
+    }
+
+    @Test
+    void filteredActivationUpdatesAllMatchingPagesAndRollsBackWhenTheCountChanges() {
+        var questions = IntStream.rangeClosed(1, 125).mapToObj(i -> draft("Filtreret spørgsmål " + i, "HARD")).toList();
+        admin().body(questions).post(IMPORT).then().statusCode(201);
+        admin().body(draft("Filtreret spørgsmål uden match", "EASY")).post(BANK).then().statusCode(201);
+        int originalId = admin().queryParam("difficulty", "HARD").get(BANK).then().statusCode(200)
+                .body("matches", equalTo(125)).body("rows.size()", equalTo(25)).extract().path("rows[0].id");
+        admin().body(Map.of("direction", "down")).patch(BANK + "/" + originalId + "/difficulty")
+                .then().statusCode(200);
+
+        String endpoint = BANK + "/active/filtered";
+        admin().queryParam("q", "FILTRERET").queryParam("categoryId", categoryId)
+                .queryParam("difficulty", "HARD").queryParam("hasImage", false).queryParam("active", true)
+                .body(Map.of("active", false, "expectedCount", 125)).patch(endpoint).then().statusCode(409);
+        admin().queryParam("active", false).get(BANK).then().statusCode(200).body("matches", equalTo(0));
+
+        admin().queryParam("q", "FILTRERET").queryParam("categoryId", categoryId)
+                .queryParam("difficulty", "HARD").queryParam("hasImage", false).queryParam("active", true)
+                .queryParam("page", 2).queryParam("pageSize", 50)
+                .body(Map.of("active", false, "expectedCount", 124)).patch(endpoint).then().statusCode(200)
+                .body("updated", equalTo(124));
+        admin().queryParam("active", true).get(BANK).then().statusCode(200).body("matches", equalTo(3));
+        admin().queryParam("active", false).get(BANK).then().statusCode(200).body("matches", equalTo(124));
+
+        admin().queryParam("active", false).body(Map.of("active", true, "expectedCount", 124))
+                .patch(endpoint).then().statusCode(200).body("updated", equalTo(124));
+        admin().queryParam("active", true).get(BANK).then().statusCode(200).body("matches", equalTo(127));
+        admin().body(Map.of("active", false, "expectedCount", 127)).patch(endpoint)
+                .then().statusCode(200).body("updated", equalTo(127));
+        client().get("/questions").then().statusCode(200).body("size()", equalTo(0));
+        admin().body(Map.of("active", true)).patch(endpoint).then().statusCode(400);
+    }
+
+    @Test
+    void deactivatesAllOneHundredActiveQuestionsInBankOfOneHundredFifty() {
+        var questions = IntStream.rangeClosed(1, 149).mapToObj(i -> draft("Bankprøve " + i, "EASY")).toList();
+        admin().body(questions).post(IMPORT).then().statusCode(201);
+        List<Integer> ids = admin().queryParam("pageSize", 50).get(BANK).then().statusCode(200)
+                .extract().jsonPath().getList("rows.id", Integer.class);
+        admin().body(Map.of("active", false, "ids", ids)).patch(BANK + "/active").then().statusCode(200);
+        admin().queryParam("active", true).get(BANK).then().statusCode(200)
+                .body("matches", equalTo(100)).body("total", equalTo(150));
+
+        admin().queryParam("active", true).queryParam("order", "newest").queryParam("pageSize", 25)
+                .body(Map.of("active", false, "expectedCount", 100)).patch(BANK + "/active/filtered")
+                .then().statusCode(200).body("updated", equalTo(100));
+        admin().queryParam("active", true).get(BANK).then().statusCode(200)
+                .body("matches", equalTo(0)).body("total", equalTo(150));
+        admin().queryParam("active", false).get(BANK).then().statusCode(200).body("matches", equalTo(150));
     }
 
     @Test

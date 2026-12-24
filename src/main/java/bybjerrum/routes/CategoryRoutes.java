@@ -12,6 +12,9 @@ public class CategoryRoutes {
     private final CategoryController categoryController;
 
     public EndpointGroup getRoutes() {
-        return () -> get("/categories", categoryController::getAll);
+        return () -> {
+            get("/categories", categoryController::getAll);
+            get("/categories/icons/{id}", categoryController::getIcon);
+        };
     }
 }

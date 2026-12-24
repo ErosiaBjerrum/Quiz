@@ -97,11 +97,12 @@ class QuizFiltersTest {
             JsonNode question = round.path("question");
             Set<String> fields = new HashSet<>();
             question.fieldNames().forEachRemaining(fields::add);
-            assertEquals(Set.of("id", "text", "difficulty", "category", "basePoints", "answers"), fields);
+            assertEquals(Set.of("id", "text", "difficulty", "category", "categoryIconKey", "basePoints", "answers"), fields);
             assertTrue(ids.add(question.get("id").asLong()));
             String text = question.get("text").asText();
             assertTrue(text.startsWith("Natur") || text.startsWith("Historie"), text);
             assertEquals(text.startsWith("Natur") ? "Natur" : "Historie", question.path("category").asText());
+            assertEquals(text.startsWith("Natur") ? "nature" : "history", question.path("categoryIconKey").asText());
             if (text.startsWith("Natur")) nature++;
             int points = pointsFor(question);
             assertTrue(points >= previousPoints);
@@ -212,10 +213,9 @@ class QuizFiltersTest {
                     var presentation = data.path("presentation");
                     assertEquals(150, presentation.path("metadataCharacterMillis").asInt());
                     assertEquals(55, presentation.path("questionCharacterMillis").asInt());
-                    long difficultyOffset = question.path("category").asText().length() * 150L + 300;
-                    long questionOffset = difficultyOffset + presentation.path("difficultyLabel").asText().length() * 150L + 300;
+                    long questionOffset = presentation.path("difficultyLabel").asText().length() * 150L + 300;
                     long presentationDuration = questionOffset + text.length() * 55L + 1200;
-                    assertEquals(difficultyOffset, presentation.path("difficultyOffset").asLong());
+                    assertEquals(0, presentation.path("difficultyOffset").asLong());
                     assertEquals(questionOffset, presentation.path("questionOffset").asLong());
                     assertEquals(presentationDuration, presentation.path("duration").asLong());
                     assertEquals(presentationDuration, answerStart - data.path("serverTime").asLong());
@@ -293,6 +293,46 @@ class QuizFiltersTest {
         socket.sendText("AUTH:" + participantToken, true).get(5, TimeUnit.SECONDS);
         nextEvent(messages, "READY", 5);
         return socket;
+    }
+
+    @Test
+    void supportsThirtyAndFiftyQuestionsInBothGameModes() throws Exception {
+        var emf = HibernateConfig.getEntityManagerFactoryForTest();
+        Category category = new CategoryDAO(emf).create(new Category("Lang quiz"));
+        var questions = new QuestionDAO(emf);
+        for (int i = 1; i <= 50; i++) {
+            Question question = new Question("Lang quiz " + i, Difficulty.VERY_EASY, category, new ArrayList<>());
+            question.getAnswers().add(new Answer("Korrekt", true, question));
+            question.getAnswers().add(new Answer("Forkert", false, question));
+            questions.create(question);
+        }
+        for (int count : List.of(30, 50)) {
+            var settings = Map.<String, Object>of("username", "Tester", "numberOfQuestions", count,
+                    "difficulties", List.of("VERY_EASY"), "categoryIds", List.of(category.getId()));
+            JsonNode room = post("/quizzes/rooms", settings, 201);
+            assertEquals(count, room.path("numberOfQuestions").asInt());
+            JsonNode quiz = post("/quizzes", settings, 201);
+            int sessionId = quiz.path("sessionId").asInt();
+            String token = quiz.path("participantToken").asText();
+            JsonNode round = quiz.path("round");
+            var ids = new HashSet<Long>();
+            for (int i = 1; i <= count; i++) {
+                assertEquals(i, round.path("progress").path("current").asInt());
+                assertEquals(count, round.path("progress").path("total").asInt());
+                JsonNode question = round.path("question");
+                assertTrue(ids.add(question.path("id").asLong()));
+                String feedback = given().port(app.port()).header("X-Quiz-Token", token)
+                        .contentType(ContentType.JSON).body(Map.of("answerId", correctAnswerId(question)))
+                        .post("/quizzes/" + sessionId + "/answer").then().statusCode(200).extract().asString();
+                JsonNode result = JSON.readTree(feedback);
+                assertEquals(i == count, result.path("finished").asBoolean());
+                if (i == count) {
+                    assertEquals(count, result.path("totalScore").asInt());
+                    assertEquals(count, result.path("maxScore").asInt());
+                }
+                round = result.path("nextRound");
+            }
+        }
     }
 
     @Test

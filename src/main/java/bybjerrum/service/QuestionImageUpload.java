@@ -43,6 +43,10 @@ public final class QuestionImageUpload {
     }
 
     public static QuestionImage optimize(byte[] bytes, String mediaType) {
+        return new QuestionImage(mediaType, optimizeContent(bytes, mediaType, MAX_EDGE));
+    }
+
+    static byte[] optimizeContent(byte[] bytes, String mediaType, int maxEdge) {
         if (bytes.length > MAX_BYTES) throw tooLarge();
         boolean png = "image/png".equals(mediaType);
         if (!png && !"image/jpeg".equals(mediaType)) throw invalid();
@@ -63,11 +67,11 @@ public final class QuestionImageUpload {
                 }
 
                 // Decode at reduced resolution before allocating the final raster.
-                int sample = Math.max(1, longest / MAX_EDGE);
+                int sample = Math.max(1, longest / maxEdge);
                 var parameters = reader.getDefaultReadParam();
                 parameters.setSourceSubsampling(sample, sample, 0, 0);
                 var decoded = reader.read(0, parameters);
-                double scale = Math.min(1, (double) MAX_EDGE / longest);
+                double scale = Math.min(1, (double) maxEdge / longest);
                 int targetWidth = Math.max(1, (int) Math.round(width * scale));
                 int targetHeight = Math.max(1, (int) Math.round(height * scale));
                 var result = resize(decoded, targetWidth, targetHeight, orientation(bytes, png), png);
@@ -76,7 +80,7 @@ public final class QuestionImageUpload {
                 } else {
                     writeJpeg(result, output);
                 }
-                return new QuestionImage(mediaType, output.toByteArray());
+                return output.toByteArray();
             } finally {
                 reader.dispose();
             }

@@ -5,7 +5,7 @@ public record QuestionPresentationTiming(long difficultyOffset, long questionOff
                                          String difficultyLabel) {
     private static final int METADATA_CHARACTER_MS = 150;
     private static final int QUESTION_CHARACTER_MS = 55;
-    private static final int ELEMENT_PAUSE_MS = 300;
+    private static final int ELEMENT_PAUSE_MS = 210;
     private static final int ANSWER_PAUSE_MS = 1200;
 
     public static QuestionPresentationTiming forQuestion(CurrentQuestionDTO question) {

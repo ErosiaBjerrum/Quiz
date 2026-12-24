@@ -213,7 +213,7 @@ class QuizFiltersTest {
                     var presentation = data.path("presentation");
                     assertEquals(150, presentation.path("metadataCharacterMillis").asInt());
                     assertEquals(55, presentation.path("questionCharacterMillis").asInt());
-                    long questionOffset = presentation.path("difficultyLabel").asText().length() * 150L + 300;
+                    long questionOffset = presentation.path("difficultyLabel").asText().length() * 150L + 210;
                     long presentationDuration = questionOffset + text.length() * 55L + 1200;
                     assertEquals(0, presentation.path("difficultyOffset").asLong());
                     assertEquals(questionOffset, presentation.path("questionOffset").asLong());

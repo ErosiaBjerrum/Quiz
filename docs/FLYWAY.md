@@ -16,6 +16,7 @@ Backendens Flyway-migrationer ligger i [src/main/resources/db/migration](../src/
 | V8 | Sikrer den eksisterende regel om tilladte brugerroller i ældre Hibernate-opdaterede databaser |
 | V9 | Tilføjer valgfrie avatar-ID'er til konti og spilleridentiteter |
 | V10 | Tilføjer aktiv-status, stabile kategoriikon-id'er og et permanent ikonbibliotek |
+| V11 | Tilføjer det serverstyrede starttidspunkt for singleplayerens aktive spørgsmål |
 
 De oprindelige SQL-filer i `docs/` dokumenterer den historiske overgang. De versionsstyrede migrationer har overtaget deres skemaændringer. Flyway håndterer transaktionerne.
 V6 og V7 forventer, at de kolonner, der skal tilføjes, ikke allerede findes. Det gør en uventet manuel skemaændring synlig.
@@ -43,7 +44,7 @@ V6 og V7 forventer, at de kolonner, der skal tilføjes, ikke allerede findes. De
    | Efter tilføjelse af genbrug af spillerum | `java -jar app.jar --baseline=7` |
 
    Baselinekommandoen gentager skemakontrollen, kræver den korrekte version og registrerer den i `flyway_schema_history`. Kommandoen starter ingen webserver og afvikler ingen versionsmigrationer. Hvis databasen allerede har Flyway-historik, skal den startes normalt.
-5. Start backend normalt med `java -jar app.jar` og de sædvanlige miljøvariabler. Fra V5 gennemfører Flyway V6–V10, fra V6 gennemføres V7–V10, og fra V7 gennemføres V8–V10. V8 bevarer den eksisterende rollebegrænsning, når den allerede findes i den kendte form. V9 giver eksisterende konti og spillere `NULL` som avatar-ID. V10 bevarer alle kategorier og spørgsmål, aktiverer eksisterende kategorier og knytter deres hidtidige ikoner til stabile id'er.
+5. Start backend normalt med `java -jar app.jar` og de sædvanlige miljøvariabler. Fra V5 gennemfører Flyway V6–V11, fra V6 gennemføres V7–V11, og fra V7 gennemføres V8–V11. V8 bevarer den eksisterende rollebegrænsning, når den allerede findes i den kendte form. V9 giver eksisterende konti og spillere `NULL` som avatar-ID. V10 bevarer alle kategorier og spørgsmål, aktiverer eksisterende kategorier og knytter deres hidtidige ikoner til stabile id'er. V11 tilføjer et tomt starttidspunkt på eksisterende quizrækker og bevarer resultater og tidligere gemte pointmodelværdier.
 
 I produktion anvendes `DEPLOYED`, `CONNECTION_STR`, `DB_NAME`, `DB_USERNAME` og `DB_PASSWORD` som hidtil. Til lokal kørsel bruges den eksisterende konfiguration for lokal PostgreSQL. Brug samme miljø både ved kontrollen, baselining og den efterfølgende opstart.
 
@@ -60,7 +61,7 @@ En tom database kræver ingen baselinekommando. Flyway opbygger hele skemaet fra
 
 ## Fremtidige ændringer
 
-- Opret næste versionsfil, eksempelvis `V10__add_example_column.sql`.
+- Opret næste versionsfil, eksempelvis `V12__add_example_column.sql`.
 - Opdatér de relevante Hibernate-entiteter og test migrationen på en tom database og en kopi med eksisterende data.
 - Tilføj nye migrationer for efterfølgende rettelser. Bevar checksums for tidligere anvendte filer ved at lade dem ligge uændrede.
 - Flyway gennemfører endnu ikke anvendte migrationer ved næste normale backendopstart. Automatisk baselining og Flyways clean-kommando er deaktiveret.

@@ -50,6 +50,12 @@ I use separate controllers, services and DAOs. This keeps HTTP handling, quiz lo
 
 Administrators create Danish questions or import JSON from the BornQuiz administration page. The backend validates every draft and repeats duplicate checks inside the import transaction. [Import format](../quiz-frontend/QUESTION-IMPORT-FORMAT.md)
 
+The admin UI posts the raw JSON array to `/admin/questions/import/preview?importId=<uuid>`. Jackson processes one row at a time. The limit is 500 questions, 64 MiB total and 8 MiB excluding image data. The optional `image` object contains `mimeType` and raw standard Base64 in `data`. Older PNG/JPEG data URLs are accepted. Static WebP images (2 MiB, 2048 pixels per side, 4 million pixels) are decoded with TwelveMonkeys and stored unchanged. JPEG and PNG retain the 15 MiB, 16,000 pixels per side and 48 megapixel input limits.
+
+Preview rows contain small thumbnails and private image references. Send the edited drafts back with the same `importId` and `recheck=true` to revalidate. Post the selected drafts to `/admin/questions/import?importId=<uuid>` to commit. A direct POST without an ID also accepts a raw import file. The duplicate key combines normalized question text with SHA-256 of the bytes to be stored, including for manual edits. Current inactive questions participate. All selected rows commit or roll back together.
+
+Run a single backend instance with a private, writable `java.io.tmpdir/bornquiz-imports` on disk. Up to eight previews can remain open with a staging limit of 128 MiB each. Processing is serialized. Completed and cancelled images are removed immediately. Unselected images remain available for correction. Unused previews expire after 30 minutes and startup clears abandoned files. Allow the request size and processing time through the reverse proxy. No schema migration is required for image import.
+
 **Multiplayer**
 
 Multiplayer uses WebSockets to send questions, results and room updates to connected players. Players join using a four-digit room code, and each participant gets a token. The host controls when the quiz starts and moves to the next question. Each question has a 30-second timer.
@@ -109,6 +115,8 @@ The backend runs on port `7070` by default for local development. The production
 | PUT | `/admin/questions/{id}` | Save an edited version as administrator |
 | PATCH | `/admin/questions/{id}/difficulty`, `/admin/questions/{id}/active` | Step difficulty or change availability as administrator |
 | POST | `/admin/questions/import/preview`, `/admin/questions/import` | Validate a JSON batch or commit the selected questions as administrator |
+| GET | `/admin/questions/import/{importId}/images/{ref}`, `/admin/questions/import/{importId}/progress` | Fetch one preview image or read progress for the current administrator |
+| DELETE | `/admin/questions/import/{importId}` | Discard the current administrator's preview |
 | GET | `/categories` | List the categories available for quiz setup |
 | POST | `/quizzes` | Start a singleplayer quiz |
 | GET | `/quizzes/{sessionId}/question` | Get the current singleplayer question |
@@ -166,7 +174,7 @@ Every server message is a JSON object with `type` and `data`:
 | `STATE` | Own current `room` credentials, game `type` and `data`, and `presence`. The snapshot includes the original question deadline and own registered option where applicable. |
 | `PRESENCE` | Own host status, server time, host reconnect deadline where applicable, disconnected names for the host, host change and available continuation choices |
 | `CLOCK`, `COUNTDOWN` | `serverTime` in Unix milliseconds, or `seconds` remaining, respectively |
-| `QUESTION` | `question` (including `basePoints`), `progress: { current, total }`, `serverTime` and `deadline` in Unix milliseconds |
+| `QUESTION` | `question` (including `basePoints`), `progress: { current, total }`, `presentation`, and `serverTime`, `answerStart` and `deadline` in Unix milliseconds |
 | `ANSWER_RECEIVED` | `answerId` of the accepted answer. Only the player who sent the accepted answer receives this event |
 | `FEEDBACK` | `correctAnswerId`, the player's own `correct` flag, and `nextAction` (`NEXT_QUESTION`, `SHOW_LEADERBOARD` or `SHOW_RESULT`). Sent after the question ends |
 | `LEADERBOARD` | `progress` and ranked `rows` |
@@ -204,17 +212,20 @@ Response: `201 Created`
       "id": 7,
       "text": "Hvad er Danmarks hovedstad?",
       "difficulty": "EASY",
-      "basePoints": 2,
+      "basePoints": 1000,
       "answers": [{"id": 4503599627370497, "text": "København"}, {"id": 4503599627370529, "text": "Aarhus"}]
     },
-    "progress": {"current": 1, "total": 5}
+    "progress": {"current": 1, "total": 5},
+    "serverTime": 1798286400000,
+    "answerStart": 1798286400000,
+    "deadline": 1798286430000
   }
 }
 ```
 
-`GET /quizzes/{sessionId}/question` returns the same round shape as the `round` field above. It includes the current question and progress set by the server.
+`GET /quizzes/{sessionId}/question` starts the current singleplayer round on first delivery and returns the same shape as the round above. The times are Unix milliseconds. Reading the same round again returns its original start and deadline.
 
-`basePoints` is the nominal value for the question's difficulty. The singleplayer screen displays it alongside the difficulty. Actual points earned are calculated separately under the game's scoring rules.
+`basePoints` is the maximum for the question's difficulty. In both game modes the server calculates the time bonus for correct answers with `Math.round(basePoints * (1 - elapsedMillis / 60000.0))`. The answer window lasts 30 seconds. Incorrect, missing and late answers earn zero points.
 
 ### Example: Submit an answer
 
@@ -222,13 +233,14 @@ Response: `201 Created`
 
 ```json
 {
-  "answerId": 4503599627370497
+  "answerId": 4503599627370497,
+  "round": 1
 }
 ```
 
-The response includes `correct`, `correctAnswer`, `correctAnswerId`, `pointsEarned`, `totalScore` and `finished`. When `finished` is false, `nextRound` has the same `question` and `progress` shape as the round returned on quiz creation. Each choice in that round contains its ID and text. The correctness information in the response applies to the question just answered.
+Submit the round number with `answerId: null` when the timer expires. The server verifies that the round is current and the deadline has passed before returning timeout feedback. The response includes `correct`, `timedOut`, `correctAnswer`, `correctAnswerId`, `pointsEarned`, `totalScore` and `finished`.
 
-On the last answer, `finished` is true, `nextRound` is null, and `maxScore` is the maximum score for that quiz. The server prepares the response data in the same transaction that updates the score and progress. React shows feedback first and uses the prepared round or result when the player continues. A five-question quiz uses one creation request and five answer requests. The question and status GET endpoints remain available for authorized clients.
+React shows feedback and requests the next question when the player continues. On the final round, `finished` is true and `maxScore` is the maximum score for the quiz.
 
 ## User Stories
 

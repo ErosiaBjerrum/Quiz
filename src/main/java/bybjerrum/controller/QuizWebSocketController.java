@@ -7,7 +7,6 @@ import bybjerrum.entity.ContestantQuizSession;
 import bybjerrum.entity.Question;
 import bybjerrum.entity.QuizPhase;
 import bybjerrum.entity.QuizSession;
-import bybjerrum.entity.ScoringMode;
 import bybjerrum.mapper.QuestionMapper;
 import bybjerrum.service.QuizService;
 import bybjerrum.service.QuizService.AnswerRejection;
@@ -37,7 +36,7 @@ import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
-import static bybjerrum.service.QuizService.MULTIPLAYER_QUESTION_DURATION_MS;
+import static bybjerrum.service.QuizService.QUESTION_DURATION_MS;
 import static bybjerrum.entity.QuizQuestionReceipt.MAX_ROUNDS;
 
 @Slf4j
@@ -78,10 +77,9 @@ public class QuizWebSocketController {
     private record RoomConnection(int sessionId, String participantToken, boolean host) {}
     private record PendingJoin(int sessionId, String username, Long userId, String avatarId, long issuedAtNanos) {}
     public record RoomJoin(int sessionId, String roomCode, String participantToken,
-                           int numberOfQuestions, ScoringMode scoringMode) {
+                           int numberOfQuestions) {
         public RoomJoin(QuizSession session, String participantToken) {
-            this(session.getId(), session.getRoomCode(), participantToken, session.getNumberOfQuestions(),
-                    session.getScoringMode() == null ? ScoringMode.CLASSIC : session.getScoringMode());
+            this(session.getId(), session.getRoomCode(), participantToken, session.getNumberOfQuestions());
         }
     }
     private record QuestionTimer(long startedAtNanos, ScheduledFuture<?> task) {}
@@ -526,7 +524,7 @@ public class QuizWebSocketController {
                 if (elapsedNanos < 0) {
                     throw AnswerRejection.QUESTION_NOT_STARTED.response();
                 }
-                if (elapsedNanos > TimeUnit.MILLISECONDS.toNanos(MULTIPLAYER_QUESTION_DURATION_MS)) {
+                if (elapsedNanos > TimeUnit.MILLISECONDS.toNanos(QUESTION_DURATION_MS)) {
                     throw AnswerRejection.QUESTION_DEADLINE_PASSED.response();
                 }
                 quizService.submitMultiplayerAnswer(sessionId, participantToken, answerId,
@@ -649,7 +647,7 @@ public class QuizWebSocketController {
         List<String> pendingNames = quizService.getRoomPlayers(sessionId).stream()
                 .filter(player -> replay.pendingTokens.contains(player.token())).map(QuizService.RoomPlayer::name).toList();
         return new QuizService.ReplayLobbyStatus(status.participants(), pendingNames, status.canStart(),
-                status.configuring(), status.numberOfQuestions(), status.scoringMode(), status.avatarIds());
+                status.configuring(), status.numberOfQuestions(), status.avatarIds());
     }
 
     private void broadcastReplayLobby(int sessionId, Set<WsContext> connections, ReplayLobby replay) {
@@ -761,7 +759,7 @@ public class QuizWebSocketController {
             }
             replayLobbies.remove(sessionId);
         }
-        startCountdown(sessionId, connections, quiz.getQuestions().getFirst(), quiz.getNumberOfQuestions(), quiz.getScoringMode());
+        startCountdown(sessionId, connections, quiz.getQuestions().getFirst(), quiz.getNumberOfQuestions());
     }
 
     private void advanceMultiplayerQuiz(RoomConnection member, Set<WsContext> connections, boolean continueFromLeaderboard) {
@@ -784,7 +782,7 @@ public class QuizWebSocketController {
         if (question == null) {
             broadcastFinal(sessionId);
         } else {
-            sendQuestion(sessionId, question, new Progress(completed + 1, session.getNumberOfQuestions()), session.getScoringMode());
+            sendQuestion(sessionId, question, new Progress(completed + 1, session.getNumberOfQuestions()));
         }
     }
 
@@ -931,7 +929,6 @@ public class QuizWebSocketController {
     private Map<String, Object> roomDetails(QuizSession session, RoomConnection member) {
         return Map.of("sessionId", session.getId(), "participantToken", member.participantToken(),
                 "roomCode", session.getRoomCode(), "numberOfQuestions", session.getNumberOfQuestions(),
-                "scoringMode", session.getScoringMode() == null ? ScoringMode.CLASSIC : session.getScoringMode(),
                 "isHost", member.host());
     }
 
@@ -1037,8 +1034,7 @@ public class QuizWebSocketController {
         }
     }
 
-    private void startCountdown(int sessionId, Set<WsContext> connections, Question firstQuestion, int totalQuestions,
-                                ScoringMode scoringMode) {
+    private void startCountdown(int sessionId, Set<WsContext> connections, Question firstQuestion, int totalQuestions) {
         StartCountdown countdown = new StartCountdown();
         startCountdowns.put(sessionId, countdown);
         broadcast(sessionId, countdownMessage(countdown.secondsLeft));
@@ -1049,7 +1045,7 @@ public class QuizWebSocketController {
                     broadcast(sessionId, countdownMessage(countdown.secondsLeft));
                 } else {
                     stopCountdown(sessionId);
-                    sendQuestion(sessionId, firstQuestion, new Progress(1, totalQuestions), scoringMode);
+                    sendQuestion(sessionId, firstQuestion, new Progress(1, totalQuestions));
                 }
             }
         }, 1, 1, TimeUnit.SECONDS);
@@ -1102,7 +1098,7 @@ public class QuizWebSocketController {
     // is still on the same question.
     private void startQuestionTimer(int sessionId, int questionIndex, long startedAtNanos) {
         Set<WsContext> connections = rooms.get(sessionId);
-        long remainingNanos = TimeUnit.MILLISECONDS.toNanos(MULTIPLAYER_QUESTION_DURATION_MS)
+        long remainingNanos = TimeUnit.MILLISECONDS.toNanos(QUESTION_DURATION_MS)
                 - (System.nanoTime() - startedAtNanos);
         ScheduledFuture<?> task = timer.schedule(() -> {
             synchronized (connections) {
@@ -1153,20 +1149,18 @@ public class QuizWebSocketController {
                 "nextAction", nextAction(feedback.current(), feedback.total()));
     }
 
-    private void sendQuestion(int sessionId, Question question, Progress progress, ScoringMode scoringMode) {
+    private void sendQuestion(int sessionId, Question question, Progress progress) {
         var questionView = QuestionMapper.toCurrentQuestionDTO(question, sessionId, progress.current() - 1);
-        var presentation = scoringMode == ScoringMode.SPEED_BONUS
-                ? QuestionPresentationTiming.forQuestion(questionView) : null;
-        long presentationDuration = presentation == null ? 0 : presentation.duration();
+        var presentation = QuestionPresentationTiming.forQuestion(questionView);
+        long presentationDuration = presentation.duration();
         long serverTime = System.currentTimeMillis();
         long startedAtNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(presentationDuration);
         long answerStart = serverTime + presentationDuration;
-        long deadline = answerStart + MULTIPLAYER_QUESTION_DURATION_MS;
+        long deadline = answerStart + QUESTION_DURATION_MS;
         startQuestionTimer(sessionId, progress.current() - 1, startedAtNanos);
-        Map<String, Object> data = new HashMap<>(Map.of(
+        Map<String, Object> data = Map.of(
                 "question", questionView, "progress", progress, "serverTime", serverTime,
-                "answerStart", answerStart, "deadline", deadline));
-        if (presentation != null) data.put("presentation", presentation);
+                "answerStart", answerStart, "deadline", deadline, "presentation", presentation);
         RoomPresence presence = roomPresence.get(sessionId);
         presence.question = data;
         presence.feedback = null;

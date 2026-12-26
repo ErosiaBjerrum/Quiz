@@ -78,14 +78,14 @@ public class QuizController {
         AnswerRequestDTO request =
                 ctx.bodyAsClass(AnswerRequestDTO.class);
 
-        if (request.getAnswerId() == null) {
-            throw new BadRequestResponse("answerId is required");
+        if (request.getAnswerId() == null && (request.getRound() == null || request.getRound() < 1)) {
+            throw new BadRequestResponse("round is required for a timeout");
         }
 
         QuizAnswerResponseDTO response = quizService.submitAnswer(
                 sessionId,
                 ctx.header(PARTICIPANT_TOKEN_HEADER),
-                request.getAnswerId()
+                request.getAnswerId(), request.getRound()
         );
 
         ctx.header("Cache-Control", "no-store").status(200).json(response);
@@ -135,7 +135,7 @@ public class QuizController {
         }
 
         return multiplayer
-                ? quizService.createMultiplayerRoomWithFilters(username, count, difficulties, categories, request.getScoringMode(), userId, request.getQuestionOrder(), avatarId)
+                ? quizService.createMultiplayerRoomWithFilters(username, count, difficulties, categories, userId, request.getQuestionOrder(), avatarId)
                 : quizService.startQuizWithFilters(username, count, difficulties, categories, userId, request.getQuestionOrder(), avatarId);
     }
 

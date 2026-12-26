@@ -4,17 +4,20 @@ import bybjerrum.dto.AdminOverviewResponse.RecentQuestion;
 import bybjerrum.entity.Difficulty;
 import bybjerrum.entity.Question;
 import jakarta.persistence.EntityManager;
+import org.hibernate.Session;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 
 public class QuestionAdminDAO {
     public record Filter(String search, Long categoryId, Difficulty difficulty, Boolean hasImage,
                          Boolean active, boolean oldestFirst, int page, int pageSize) {}
     public record Page(List<Question> questions, long matches, long total) {}
-    public record TextEntry(Long id, String text) {}
+    public record TextEntry(Long id, String text, UUID imageId) {}
     public record DifficultyCount(Long categoryId, Difficulty difficulty, Long count, Long withImage) {}
     private record Criteria(String where, Map<String, Object> parameters) {}
 
@@ -80,8 +83,19 @@ public class QuestionAdminDAO {
 
     public List<TextEntry> questionTexts(EntityManager em) {
         return em.createQuery("""
-                SELECT q.id, q.text FROM Question q WHERE NOT q.replaced AND q.text IS NOT NULL
+                SELECT q.id, q.text, q.imageId FROM Question q WHERE NOT q.replaced AND q.text IS NOT NULL
                 """, TextEntry.class).getResultList();
+    }
+
+    public Map<UUID, String> imageHashes(EntityManager em, Set<UUID> ids) {
+        Map<UUID, String> hashes = new HashMap<>();
+        if (ids.isEmpty()) return hashes;
+        // Only hash images for matching question texts. No image bytes leave PostgreSQL.
+        var rows = em.unwrap(Session.class).createNativeQuery("""
+                SELECT id, encode(sha256(content), 'hex') FROM question_image WHERE id IN (:ids)
+                """, Object[].class).setParameter("ids", ids).getResultList();
+        for (Object[] row : rows) hashes.put((UUID) row[0], (String) row[1]);
+        return hashes;
     }
 
     public List<DifficultyCount> activeDifficultyCounts(EntityManager em) {

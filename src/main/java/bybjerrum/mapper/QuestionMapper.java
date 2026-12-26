@@ -28,7 +28,7 @@ public class QuestionMapper {
                 question.getText(),
                 question.getDifficulty(),
                 question.getCategory() == null ? null : question.getCategory().getName(),
-                question.getDifficulty().getBasePoints(),
+                question.getDifficulty().getMaxPoints(),
                 shuffledOptions(question, sessionId, roundIndex),
                 imagePath(question),
                 question.getCategory() == null ? null : question.getCategory().getIconKey()

@@ -13,4 +13,8 @@ public enum Difficulty {
     VERY_HARD(5);
 
     private final int basePoints;
+
+    public int getMaxPoints() {
+        return basePoints * 500;
+    }
 }

@@ -5,7 +5,6 @@ import bybjerrum.entity.ContestantQuizSession;
 import bybjerrum.entity.Question;
 import bybjerrum.entity.QuizPhase;
 import bybjerrum.entity.QuizSession;
-import bybjerrum.entity.ScoringMode;
 import bybjerrum.entity.User;
 import io.javalin.http.BadRequestResponse;
 import io.javalin.http.ForbiddenResponse;
@@ -217,7 +216,6 @@ public class QuizSessionDAO {
             next.setRoomCode(previous.getRoomCode());
             next.setRoomSeriesId(previous.getRoomSeriesId() == null ? previous.getId() : previous.getRoomSeriesId());
             next.setQuestions(new ArrayList<>());
-            next.setScoringMode(ScoringMode.CLASSIC);
             previous.setRoomCode(null);
             previous.setReplayAvailable(false);
             em.flush();

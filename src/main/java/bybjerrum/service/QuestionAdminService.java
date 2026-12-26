@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 
@@ -44,10 +45,11 @@ public class QuestionAdminService {
                       String correctAnswer, List<String> incorrectAnswers, Difficulty difficulty,
                       String imagePath, boolean active) {}
     public record Page(List<Row> rows, long matches, long total) {}
+    private record QuestionKey(String text, String imageHash) {}
     public record PreviewRow(int index, JsonNode draft, Long categoryId, String status, String message,
-                             String unknownCategory) {}
+                             String unknownCategory, UUID importId, String thumbnail) {}
     private record Draft(Category category, Difficulty difficulty, String question, String correctAnswer,
-                         List<String> incorrectAnswers, QuestionImage image, boolean retainImage) {}
+                         List<String> incorrectAnswers) {}
 
     public Page list(QuestionAdminDAO.Filter filter) {
         return database.fromSession(em -> {
@@ -85,14 +87,17 @@ public class QuestionAdminService {
         return write(em -> {
             Question old = id == null ? null : current(em, id);
             Draft draft = validate(body, categories(em));
-            if (existingTexts(em, id).contains(key(draft.question()))) {
+            boolean retainImage = old != null && !body.has("image");
+            QuestionImage image = retainImage ? old.getImage() : QuestionImageUpload.read(body.path("image"));
+            var candidate = new QuestionKey(key(draft.question()), image == null ? null : image.contentHash());
+            if (existingKeys(em, Set.of(candidate.text()), id).contains(candidate)) {
                 throw new ConflictResponse("Spørgsmålet findes allerede i spørgsmålsbanken.",
                         Map.of("code", "DUPLICATE_QUESTION"));
             }
-            var question = create(em, draft);
+            var question = create(em, draft, retainImage ? null : image);
             if (old != null) {
                 replace(old, question);
-                if (draft.retainImage()) question.setImageId(old.getImageId());
+                if (retainImage) question.setImageId(old.getImageId());
             }
             return row(question);
         });
@@ -161,54 +166,60 @@ public class QuestionAdminService {
         return question;
     }
 
-    public List<PreviewRow> preview(JsonNode batch) {
-        requireBatch(batch);
+    List<PreviewRow> preview(List<QuestionImports.Row> batch, UUID importId) {
         return database.fromSession(em -> {
             var categories = categories(em);
-            var duplicateKeys = existingTexts(em, null);
-            var seen = new HashSet<String>();
+            var duplicateKeys = existingKeys(em, questionTexts(batch), null);
+            var seen = new HashSet<QuestionKey>();
             var result = new ArrayList<PreviewRow>();
             for (int i = 0; i < batch.size(); i++) {
-                JsonNode input = batch.get(i);
+                var row = batch.get(i);
+                JsonNode input = row.draft();
                 var category = findCategory(input, categories);
                 Long categoryId = category == null ? null : category.getId();
+                String thumbnail = row.image() == null ? null : row.image().thumbnail();
                 try {
-                    Draft draft = validate(input, categories);
-                    String normalized = key(draft.question());
+                    Draft draft = validate(row, categories);
+                    var normalized = questionKey(draft, row);
                     String message = duplicateKeys.contains(normalized) ? "Spørgsmålet findes allerede i banken."
                             : !seen.add(normalized) ? "Samme spørgsmål findes tidligere i filen." : "";
-                    result.add(new PreviewRow(i, input, categoryId, message.isEmpty() ? "valid" : "duplicate", message, null));
+                    result.add(new PreviewRow(i, input, categoryId, message.isEmpty() ? "valid" : "duplicate",
+                            message, null, importId, thumbnail));
                 } catch (IllegalArgumentException error) {
                     String name = clean(input.path("category").asText(""));
                     String unknown = category == null && !input.has("categoryId") && input.path("category").isTextual()
                             && !name.isEmpty() && name.length() <= 100 ? name : null;
-                    result.add(new PreviewRow(i, input, categoryId, "invalid", error.getMessage(), unknown));
+                    result.add(new PreviewRow(i, input, categoryId, "invalid", error.getMessage(), unknown, importId, thumbnail));
                 }
             }
             return result;
         });
     }
 
-    public int importBatch(JsonNode batch) {
-        requireBatch(batch);
+    int importBatch(List<QuestionImports.Row> batch, Runnable progress) {
         return write(em -> {
             var categories = categories(em);
-            var keys = existingTexts(em, null);
-            var drafts = new ArrayList<Draft>();
+            var keys = existingKeys(em, questionTexts(batch), null);
             for (int i = 0; i < batch.size(); i++) {
+                var row = batch.get(i);
                 Draft draft;
                 try {
-                    draft = validate(batch.get(i), categories);
+                    draft = validate(row, categories);
                 } catch (IllegalArgumentException error) {
                     throw new IllegalArgumentException("Valgt række " + (i + 1) + ": " + error.getMessage());
                 }
-                if (!keys.add(key(draft.question()))) {
+                if (!keys.add(questionKey(draft, row))) {
                     throw new ConflictResponse("Række " + (i + 1) + " er en dublet. Kontrollér filen igen.");
                 }
-                drafts.add(draft);
+                create(em, draft, row.image() == null ? null : row.image().load());
+                // Release Hibernate's binary snapshots without committing part of the batch.
+                if (row.image() != null || (i + 1) % 25 == 0) {
+                    em.flush();
+                    em.clear();
+                }
+                progress.run();
             }
-            drafts.forEach(draft -> create(em, draft));
-            return drafts.size();
+            return batch.size();
         });
     }
 
@@ -223,15 +234,35 @@ public class QuestionAdminService {
         return question;
     }
 
-    private Set<String> existingTexts(EntityManager em, Long excludedId) {
+    private static QuestionKey questionKey(Draft draft, QuestionImports.Row row) {
+        return new QuestionKey(key(draft.question()), row.image() == null ? null : row.image().hash());
+    }
+
+    private static Set<String> questionTexts(List<QuestionImports.Row> batch) {
         Set<String> texts = new HashSet<>();
-        questions.questionTexts(em).stream().filter(entry -> !entry.id().equals(excludedId))
-                .forEach(entry -> texts.add(key(entry.text())));
+        batch.forEach(row -> texts.add(key(row.draft().path("question").asText(""))));
         return texts;
+    }
+
+    private Set<QuestionKey> existingKeys(EntityManager em, Set<String> texts, Long excludedId) {
+        var matches = questions.questionTexts(em).stream()
+                .filter(row -> !row.id().equals(excludedId) && texts.contains(key(row.text())))
+                .toList();
+        Set<UUID> images = new HashSet<>();
+        for (var row : matches) if (row.imageId() != null) images.add(row.imageId());
+        var hashes = questions.imageHashes(em, images);
+        Set<QuestionKey> keys = new HashSet<>();
+        for (var row : matches) keys.add(new QuestionKey(key(row.text()), hashes.get(row.imageId())));
+        return keys;
     }
 
     private static List<Category> categories(EntityManager em) {
         return em.createQuery("SELECT c FROM Category c ORDER BY c.id", Category.class).getResultList();
+    }
+
+    private static Draft validate(QuestionImports.Row row, List<Category> categories) {
+        if (row.imageError() != null) throw new IllegalArgumentException(row.imageError());
+        return validate(row.draft(), categories);
     }
 
     private static Draft validate(JsonNode input, List<Category> categories) {
@@ -257,9 +288,7 @@ public class QuestionAdminService {
             wrong.add(answer);
         }
         String question = requiredText(input.path("question"), "Spørgsmål", 255);
-        JsonNode image = input.path("image");
-        return new Draft(category, difficulty, question, correct, wrong, QuestionImageUpload.read(image),
-                image.isMissingNode());
+        return new Draft(category, difficulty, question, correct, wrong);
     }
 
     private static Category findCategory(JsonNode input, List<Category> categories) {
@@ -290,19 +319,13 @@ public class QuestionAdminService {
         return value == null ? "" : WHITESPACE.matcher(value).replaceAll(" ").strip();
     }
 
-    private static void requireBatch(JsonNode batch) {
-        if (!batch.isArray() || batch.isEmpty() || batch.size() > MAX_IMPORT_ROWS) {
-            throw new IllegalArgumentException("Angiv en JSON-liste med 1–500 spørgsmål.");
-        }
-    }
-
-    private static Question create(EntityManager em, Draft draft) {
+    private static Question create(EntityManager em, Draft draft, QuestionImage image) {
         var question = new Question(draft.question(), draft.difficulty(), draft.category(), new ArrayList<>());
         question.getAnswers().add(new Answer(draft.correctAnswer(), true, question));
         draft.incorrectAnswers().forEach(text -> question.getAnswers().add(new Answer(text, false, question)));
-        if (draft.image() != null) {
-            em.persist(draft.image());
-            question.setImageId(draft.image().getId());
+        if (image != null) {
+            em.persist(image);
+            question.setImageId(image.getId());
         }
         em.persist(question);
         return question;

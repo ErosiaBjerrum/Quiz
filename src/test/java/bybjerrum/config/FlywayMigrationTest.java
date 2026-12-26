@@ -49,7 +49,7 @@ class FlywayMigrationTest {
         try (var database = HibernateConfig.createMigratedSessionFactory(properties);
              var connection = connect(properties)) {
             assertEquals("validate", database.getProperties().get("hibernate.hbm2ddl.auto"));
-            assertEquals(List.of("1:SQL", "2:SQL", "3:SQL", "4:SQL", "5:SQL", "6:SQL", "7:SQL", "8:SQL", "9:SQL", "10:SQL"), migrationHistory(connection));
+            assertEquals(List.of("1:SQL", "2:SQL", "3:SQL", "4:SQL", "5:SQL", "6:SQL", "7:SQL", "8:SQL", "9:SQL", "10:SQL", "11:SQL"), migrationHistory(connection));
             assertEquals(List.of("1"), query(connection, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'app_users'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%role%'"));
             execute(connection, readResource("/schema/6c-data.sql"));
             database.inSession(session -> {
@@ -60,7 +60,7 @@ class FlywayMigrationTest {
         }
         DatabaseMigrations.migrate(properties);
         try (var connection = connect(properties)) {
-            assertEquals(10, migrationHistory(connection).size());
+            assertEquals(11, migrationHistory(connection).size());
         }
     }
 
@@ -82,11 +82,12 @@ class FlywayMigrationTest {
             assertEquals(before, snapshot(connection, true));
             try (var database = HibernateConfig.createMigratedSessionFactory(properties)) {
                 assertEquals("validate", database.getProperties().get("hibernate.hbm2ddl.auto"));
-                assertEquals(List.of("5:BASELINE", "6:SQL", "7:SQL", "8:SQL", "9:SQL", "10:SQL"), migrationHistory(connection));
+                assertEquals(List.of("5:BASELINE", "6:SQL", "7:SQL", "8:SQL", "9:SQL", "10:SQL", "11:SQL"), migrationHistory(connection));
                 assertEquals(before, snapshot(connection, true));
                 assertEquals(List.of("0"), query(connection, """
                         SELECT count(*) FROM quizsession
-                        WHERE questionorder IS NOT NULL OR roomseriesid IS NOT NULL OR replayavailable IS NOT NULL
+                        WHERE questionorder IS NOT NULL OR roomseriesid IS NOT NULL
+                              OR replayavailable IS NOT NULL OR answerstartmillis IS NOT NULL
                         """));
                 database.inSession(session -> {
                     assertEquals("First fixture question", session.find(Question.class, 1L).getText());
@@ -94,7 +95,7 @@ class FlywayMigrationTest {
                 });
             }
             DatabaseMigrations.migrate(properties);
-            assertEquals(List.of("5:BASELINE", "6:SQL", "7:SQL", "8:SQL", "9:SQL", "10:SQL"), migrationHistory(connection));
+            assertEquals(List.of("5:BASELINE", "6:SQL", "7:SQL", "8:SQL", "9:SQL", "10:SQL", "11:SQL"), migrationHistory(connection));
             assertEquals(before, snapshot(connection, true));
             assertEquals(List.of("3"), query(connection, "INSERT INTO category(name) VALUES ('New category') RETURNING id"));
         }
@@ -111,7 +112,7 @@ class FlywayMigrationTest {
             assertEquals(6, DatabaseMigrations.checkBaseline(properties));
             DatabaseMigrations.baseline(properties, 6);
             try (var database = HibernateConfig.createMigratedSessionFactory(properties)) {
-                assertEquals(List.of("6:BASELINE", "7:SQL", "8:SQL", "9:SQL", "10:SQL"), migrationHistory(connection));
+                assertEquals(List.of("6:BASELINE", "7:SQL", "8:SQL", "9:SQL", "10:SQL", "11:SQL"), migrationHistory(connection));
                 assertEquals(before, snapshot(connection, true));
                 assertEquals(List.of("RANDOM"), query(connection, "SELECT questionorder FROM quizsession WHERE id = 2"));
             }
@@ -130,6 +131,8 @@ class FlywayMigrationTest {
             execute(connection, """
                     ALTER TABLE app_users DROP COLUMN avatarid;
                     ALTER TABLE contestant DROP COLUMN avatarid;
+                    ALTER TABLE quizsession DROP COLUMN answerstartmillis,
+                        ADD COLUMN scoringmode varchar(255) CHECK (scoringmode IN ('CLASSIC', 'SPEED_BONUS'));
                     ALTER TABLE category DROP COLUMN active, DROP COLUMN icon_key;
                     DROP TABLE category_icon;
                     """);
@@ -143,7 +146,7 @@ class FlywayMigrationTest {
             assertFalse(hasHistory(connection));
             DatabaseMigrations.baseline(properties, 7);
             try (var database = HibernateConfig.createMigratedSessionFactory(properties)) {
-                assertEquals(List.of("7:BASELINE", "8:SQL", "9:SQL", "10:SQL"), migrationHistory(connection));
+                assertEquals(List.of("7:BASELINE", "8:SQL", "9:SQL", "10:SQL", "11:SQL"), migrationHistory(connection));
                 assertEquals(before, snapshot(connection, false));
             }
             assertThrows(IllegalStateException.class, () -> DatabaseMigrations.baseline(properties, 7));
@@ -160,7 +163,7 @@ class FlywayMigrationTest {
             execute(connection, readResource("/schema/6c-data.sql"));
             var before = snapshot(connection, false);
             try (var database = HibernateConfig.createMigratedSessionFactory(properties)) {
-                assertEquals(10, migrationHistory(connection).size());
+                assertEquals(11, migrationHistory(connection).size());
                 assertEquals(before, snapshot(connection, false));
                 assertEquals(List.of("0"), query(connection, "SELECT count(*) FROM app_users WHERE avatarid IS NOT NULL"));
                 assertEquals(List.of("0"), query(connection, "SELECT count(*) FROM contestant WHERE avatarid IS NOT NULL"));
@@ -184,7 +187,7 @@ class FlywayMigrationTest {
             execute(connection, "INSERT INTO category(name) VALUES ('90''erne'), ('Film og tv'), ('Ny kategori')");
             var before = snapshot(connection, false);
             try (var database = HibernateConfig.createMigratedSessionFactory(properties)) {
-                assertEquals(10, migrationHistory(connection).size());
+                assertEquals(11, migrationHistory(connection).size());
                 assertEquals(before, snapshot(connection, false));
                 assertEquals(List.of("geography", "default", "90s", "film-tv", "default"),
                         query(connection, "SELECT icon_key FROM category ORDER BY id"));
@@ -210,7 +213,7 @@ class FlywayMigrationTest {
             assertEquals(7, DatabaseMigrations.checkBaseline(properties));
             DatabaseMigrations.baseline(properties, 7);
             try (var database = HibernateConfig.createMigratedSessionFactory(properties)) {
-                assertEquals(List.of("7:BASELINE", "8:SQL", "9:SQL", "10:SQL"), migrationHistory(connection));
+                assertEquals(List.of("7:BASELINE", "8:SQL", "9:SQL", "10:SQL", "11:SQL"), migrationHistory(connection));
                 assertEquals(before, snapshot(connection, false));
                 assertThrows(SQLException.class, () -> execute(connection, "UPDATE app_users SET role = 'INVALID' WHERE id = 1"));
             }
@@ -304,6 +307,7 @@ class FlywayMigrationTest {
             String row = "to_jsonb(t)";
             if (table.equals("app_users") || table.equals("contestant")) row += " - 'avatarid'";
             if (table.equals("category")) row += " - 'active' - 'icon_key'";
+            if (table.equals("quizsession")) row += " - 'answerstartmillis'";
             if (ignoreNewColumns && table.equals("quizsession")) row += " - 'questionorder' - 'roomseriesid' - 'replayavailable'";
             result.put(table, query(connection, "SELECT (" + row + ")::text FROM " + table + " t ORDER BY 1"));
         }

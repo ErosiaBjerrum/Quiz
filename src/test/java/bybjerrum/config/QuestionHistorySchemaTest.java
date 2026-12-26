@@ -58,7 +58,10 @@ class QuestionHistorySchemaTest {
         String url = createIsolatedSchema("fresh_6d");
         try (SessionFactory database = createMapping(url, "create-drop");
              Connection connection = connect(url)) {
-            execute(connection, readResource("/schema/6c-data.sql"));
+            execute(connection, readResource("/schema/6c-data.sql")
+                    .replace(", scoringMode)", ")")
+                    .replace("'LOBBY', NULL)", "'LOBBY')")
+                    .replace("'FINISHED', 'SPEED_BONUS')", "'FINISHED')"));
             verifyMapping(database);
             verifyConstraints(connection);
         }
@@ -88,6 +91,7 @@ class QuestionHistorySchemaTest {
             execute(connection, Files.readString(Path.of("docs/add-multiplayer-replay.sql")));
             execute(connection, readResource("/db/migration/V9__add_avatars.sql"));
             execute(connection, readResource("/db/migration/V10__add_category_administration.sql"));
+            execute(connection, readResource("/db/migration/V11__add_singleplayer_answer_start.sql"));
             assertEquals(List.of("0"), query(connection, "SELECT count(*) FROM quizsession WHERE questionorder IS NOT NULL"));
             assertEquals(List.of("2"), query(connection, """
                     SELECT count(*) FROM question WHERE active AND NOT replaced AND original_id IS NULL AND image_id IS NULL
@@ -157,6 +161,7 @@ class QuestionHistorySchemaTest {
             execute(connection, Files.readString(Path.of("docs/add-multiplayer-replay.sql")));
             execute(connection, readResource("/db/migration/V9__add_avatars.sql"));
             execute(connection, readResource("/db/migration/V10__add_category_administration.sql"));
+            execute(connection, readResource("/db/migration/V11__add_singleplayer_answer_start.sql"));
             assertEquals(List.of("0"), query(connection, "SELECT count(*) FROM quizsession WHERE questionorder IS NOT NULL"));
             try (SessionFactory database = createMapping(url, "validate")) {
                 new QuestionHistoryDAO(database).recordPresentation(new Presentation(2, 1, 1, 2), SEEN_AT);
@@ -324,7 +329,7 @@ class QuestionHistorySchemaTest {
             if (table.equals("contestantquizsession") && !includeAccountLink) row += " - 'user_id'";
             if (table.equals("category")) row += " - 'active' - 'icon_key'";
             if (table.equals("question")) row += " - 'active' - 'replaced' - 'image_id' - 'original_id'";
-            if (table.equals("quizsession")) row += " - 'questionorder' - 'roomseriesid' - 'replayavailable'";
+            if (table.equals("quizsession")) row += " - 'questionorder' - 'roomseriesid' - 'replayavailable' - 'answerstartmillis'";
             if (table.equals("app_users") || table.equals("contestant")) row += " - 'avatarid'";
             snapshot.put(table, query(connection, "SELECT (" + row + ")::text FROM " + table + " t ORDER BY 1"));
         }

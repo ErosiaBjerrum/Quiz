@@ -11,7 +11,6 @@ import bybjerrum.entity.Question;
 import bybjerrum.entity.QuestionOrder;
 import bybjerrum.entity.QuizPhase;
 import bybjerrum.entity.QuizSession;
-import bybjerrum.entity.ScoringMode;
 import bybjerrum.security.TokenService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -20,6 +19,10 @@ import io.restassured.http.ContentType;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import org.hibernate.SessionFactory;
 
 import java.io.IOException;
@@ -69,7 +72,7 @@ class QuizFiltersTest {
                 }
             }
         }
-        app = new ApplicationConfig().createApp(emf, new TokenService("test-secret")).start(0);
+        app = new ApplicationConfig().createApp(emf, new TokenService("test-secret"), Clock.fixed(Instant.EPOCH, ZoneOffset.UTC), false).start(0);
     }
 
     @AfterAll
@@ -107,20 +110,19 @@ class QuizFiltersTest {
             int points = pointsFor(question);
             assertTrue(points >= previousPoints);
             previousPoints = points;
-            assertEquals(points, question.path("basePoints").intValue());
+            assertEquals(points * 500, question.path("basePoints").intValue());
             if (points == 1) easy++;
             String feedback = given().port(app.port()).header("X-Quiz-Token", participantToken)
                     .contentType(ContentType.JSON).body(Map.of("answerId", correctAnswerId(question)))
                     .post("/quizzes/" + sessionId + "/answer").then().statusCode(200).extract().asString();
             JsonNode result = JSON.readTree(feedback);
-            assertEquals(points, result.get("pointsEarned").asInt());
+            assertEquals(points * 500, result.get("pointsEarned").asInt());
             assertEquals(i == 9, result.path("finished").asBoolean());
-            round = result.path("nextRound");
             if (i == 9) {
-                assertTrue(round.isNull());
-                assertEquals(30, result.path("maxScore").asInt());
-                assertEquals(30, result.path("totalScore").asInt());
+                assertEquals(15_000, result.path("maxScore").asInt());
+                assertEquals(15_000, result.path("totalScore").asInt());
             } else {
+                round = getQuestion(sessionId, participantToken);
                 assertEquals(2, round.path("question").path("answers").size());
                 for (JsonNode answer : round.path("question").path("answers")) {
                     assertEquals(2, answer.size());
@@ -132,7 +134,7 @@ class QuizFiltersTest {
         assertEquals(5, nature);
         given().port(app.port()).header("X-Quiz-Token", participantToken)
                 .get("/quizzes/" + sessionId + "/status").then().statusCode(200)
-                .body("finished", equalTo(true)).body("score", equalTo(30));
+                .body("finished", equalTo(true)).body("score", equalTo(15_000));
     }
 
     @Test
@@ -148,29 +150,22 @@ class QuizFiltersTest {
 
     @Test
     void hostAndJoiningParticipantReceiveTheSameLobbySettings() throws Exception {
-        for (ScoringMode scoringMode : ScoringMode.values()) {
-            int count = scoringMode == ScoringMode.CLASSIC ? 5 : 10;
-            var settings = new HashMap<>(settings("Vært", count));
-            settings.put("scoringMode", scoringMode.name());
-            JsonNode host = post("/quizzes/rooms", settings, 201);
-            JsonNode guest = post("/quizzes/rooms/join",
-                    Map.of("username", "Gæst", "roomCode", host.path("roomCode").asText()), 200);
-
-            for (JsonNode room : List.of(host, guest)) {
-                assertEquals(count, room.path("numberOfQuestions").asInt());
-                assertEquals(scoringMode.name(), room.path("scoringMode").asText());
-            }
-            assertEquals(host.path("sessionId"), guest.path("sessionId"));
-            assertEquals(host.path("roomCode"), guest.path("roomCode"));
-            assertNotEquals(host.path("participantToken"), guest.path("participantToken"));
+        int count = 10;
+        JsonNode host = post("/quizzes/rooms", settings("Vært", count), 201);
+        JsonNode guest = post("/quizzes/rooms/join",
+                Map.of("username", "Gæst", "roomCode", host.path("roomCode").asText()), 200);
+        for (JsonNode room : List.of(host, guest)) {
+            assertEquals(count, room.path("numberOfQuestions").asInt());
+            assertFalse(room.has("scoringMode"));
         }
+        assertEquals(host.path("sessionId"), guest.path("sessionId"));
+        assertEquals(host.path("roomCode"), guest.path("roomCode"));
+        assertNotEquals(host.path("participantToken"), guest.path("participantToken"));
     }
 
     @Test
     void speedBonusUsesFilteredQuestionsAndIgnoresMissingAndLateAnswers() throws Exception {
-        var settings = new java.util.HashMap<>(settings("Vært", 5));
-        settings.put("scoringMode", "SPEED_BONUS");
-        JsonNode room = post("/quizzes/rooms", settings, 201);
+        JsonNode room = post("/quizzes/rooms", settings("Vært", 5), 201);
         int sessionId = room.get("sessionId").asInt();
         String hostToken = room.get("participantToken").asText();
         HibernateConfig.getEntityManagerFactoryForTest().unwrap(SessionFactory.class).inSession(em -> {
@@ -178,7 +173,6 @@ class QuizFiltersTest {
             assertEquals(QuizPhase.LOBBY, lobby.getPhase());
             assertTrue(lobby.getQuestions().isEmpty());
             assertEquals(5, lobby.getNumberOfQuestions());
-            assertEquals(ScoringMode.SPEED_BONUS, lobby.getScoringMode());
             assertEquals(QuestionOrder.ASCENDING, lobby.getQuestionOrder());
             assertEquals(Set.of(Difficulty.VERY_EASY, Difficulty.VERY_HARD), lobby.getDifficultyFilters());
             assertEquals(Set.of(firstCategory, secondCategory),
@@ -187,7 +181,7 @@ class QuizFiltersTest {
         JsonNode guest = post("/quizzes/rooms/join",
                 Map.of("username", "Gæst", "roomCode", room.get("roomCode").asText()), 200);
         assertEquals(5, guest.path("numberOfQuestions").asInt());
-        assertEquals("SPEED_BONUS", guest.path("scoringMode").asText());
+        assertFalse(guest.has("scoringMode"));
 
         BlockingQueue<JsonNode> messages = new LinkedBlockingQueue<>();
         BlockingQueue<JsonNode> guestMessages = new LinkedBlockingQueue<>();
@@ -220,7 +214,7 @@ class QuizFiltersTest {
                     assertEquals(presentationDuration, presentation.path("duration").asLong());
                     assertEquals(presentationDuration, answerStart - data.path("serverTime").asLong());
                     assertEquals(30_000, data.path("deadline").asLong() - answerStart);
-                    assertEquals(pointsFor(question), question.path("basePoints").intValue());
+                    assertEquals(pointsFor(question) * 500, question.path("basePoints").intValue());
                     assertTrue(pointsFor(question) >= previousPoints);
                     previousPoints = pointsFor(question);
                     hostMax += pointsFor(question) * 500;
@@ -327,10 +321,10 @@ class QuizFiltersTest {
                 JsonNode result = JSON.readTree(feedback);
                 assertEquals(i == count, result.path("finished").asBoolean());
                 if (i == count) {
-                    assertEquals(count, result.path("totalScore").asInt());
-                    assertEquals(count, result.path("maxScore").asInt());
+                    assertEquals(count * 500, result.path("totalScore").asInt());
+                    assertEquals(count * 500, result.path("maxScore").asInt());
                 }
-                round = result.path("nextRound");
+                if (i < count) round = getQuestion(sessionId, token);
             }
         }
     }
@@ -403,6 +397,11 @@ class QuizFiltersTest {
             if ("Korrekt".equals(answer.get("text").asText())) return answer.get("id").asLong();
         }
         return fail("Question has no correct answer");
+    }
+
+    private JsonNode getQuestion(int sessionId, String token) throws Exception {
+        return JSON.readTree(given().port(app.port()).header("X-Quiz-Token", token)
+                .get("/quizzes/" + sessionId + "/question").then().statusCode(200).extract().asString());
     }
 
     private int pointsFor(JsonNode question) {

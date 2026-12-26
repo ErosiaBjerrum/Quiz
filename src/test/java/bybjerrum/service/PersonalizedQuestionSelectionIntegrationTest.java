@@ -79,7 +79,7 @@ class PersonalizedQuestionSelectionIntegrationTest {
 
         var quizService = new QuizService(new QuizSessionDAO(emf),
                 new ContestantQuizSessionDAO(emf), questionDAO, selection,
-                new QuestionPresentationService(new QuestionHistoryDAO(emf), Clock.fixed(NOW, ZoneOffset.UTC)));
+                new QuestionPresentationService(new QuestionHistoryDAO(emf), Clock.fixed(NOW, ZoneOffset.UTC)), Clock.fixed(NOW, ZoneOffset.UTC));
         var player = quizService.startQuizWithFilters("History player", 5, List.of(),
                 List.of(fixture.category()), fixture.user().getId());
         var chosen = player.getQuizSession().getQuestions();

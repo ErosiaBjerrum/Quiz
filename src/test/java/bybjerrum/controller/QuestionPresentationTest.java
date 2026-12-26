@@ -65,7 +65,7 @@ class QuestionPresentationTest {
     }
 
     @Test
-    void explicitAndImplicitReceiptsCountOnceAndPrefetchDoesNotCount() throws Exception {
+    void explicitAndImplicitReceiptsCountOnceAndDeliveryDoesNotCount() throws Exception {
         var scenario = fixture("singleplayer", 7);
         var quiz = startQuiz(scenario, scenario.user());
         var first = quiz.path("round");
@@ -81,8 +81,8 @@ class QuestionPresentationTest {
         acknowledge(quiz, 1, token(quiz), 202);
         var correct = answer(quiz, answerId(first, "Rigtigt"), 200);
         assertTrue(correct.path("correct").asBoolean());
-        assertEquals(2, correct.path("totalScore").asInt());
-        var second = correct.path("nextRound");
+        assertEquals(1_000, correct.path("totalScore").asInt());
+        var second = getQuestion(quiz);
         long secondId = questionId(second);
         assertEquals(Set.of(firstId), history(scenario).keySet());
         answer(quiz, Long.MAX_VALUE, 400);
@@ -90,8 +90,8 @@ class QuestionPresentationTest {
 
         var wrong = answer(quiz, answerId(second, "Forkert"), 200);
         assertFalse(wrong.path("correct").asBoolean());
-        assertEquals(2, wrong.path("totalScore").asInt());
-        long prefetched = questionId(wrong.path("nextRound"));
+        assertEquals(1_000, wrong.path("totalScore").asInt());
+        long delivered = questionId(getQuestion(quiz));
         acknowledge(quiz, 1, token(quiz), 202);
         acknowledge(quiz, 2, token(quiz), 202);
         awaitHistory(scenario, 2);
@@ -102,8 +102,8 @@ class QuestionPresentationTest {
         var selectedIds = Set.copyOf(selected.stream().map(Question::getId).toList());
         assertFalse(selectedIds.contains(firstId));
         assertFalse(selectedIds.contains(secondId));
-        assertTrue(selectedIds.contains(prefetched));
-        assertFalse(history(scenario).containsKey(prefetched));
+        assertTrue(selectedIds.contains(delivered));
+        assertFalse(history(scenario).containsKey(delivered));
     }
 
     @Test
@@ -111,15 +111,19 @@ class QuestionPresentationTest {
         var scenario = fixture("late-receipt", 5);
         var quiz = startQuiz(scenario, scenario.user());
         var first = quiz.path("round");
-        var second = answer(quiz, answerId(first, "Rigtigt"), 200).path("nextRound");
-        var third = answer(quiz, answerId(second, "Rigtigt"), 200).path("nextRound");
+        answer(quiz, answerId(first, "Rigtigt"), 200);
+        var second = getQuestion(quiz);
+        answer(quiz, answerId(second, "Rigtigt"), 200);
+        var third = getQuestion(quiz);
 
         // The browser's separate request for round three is delayed past display of round four.
-        var fourth = answer(quiz, answerId(third, "Forkert"), 200).path("nextRound");
+        answer(quiz, answerId(third, "Forkert"), 200);
+        var fourth = getQuestion(quiz);
         acknowledge(quiz, 4, token(quiz), 202);
         awaitHistory(scenario, 4);
         acknowledge(quiz, 3, token(quiz), 202);
-        var fifth = answer(quiz, answerId(fourth, "Rigtigt"), 200).path("nextRound");
+        answer(quiz, answerId(fourth, "Rigtigt"), 200);
+        var fifth = getQuestion(quiz);
         acknowledge(quiz, 5, token(quiz), 202);
         // Leave the displayed fifth question without answering or sending another request.
         awaitHistory(scenario, 5);
@@ -134,8 +138,10 @@ class QuestionPresentationTest {
         var scenario = fixture("late-after-write-failure", 5);
         var quiz = startQuiz(scenario, scenario.user());
         var first = quiz.path("round");
-        var second = answer(quiz, answerId(first, "Rigtigt"), 200).path("nextRound");
-        var third = answer(quiz, answerId(second, "Rigtigt"), 200).path("nextRound");
+        answer(quiz, answerId(first, "Rigtigt"), 200);
+        var second = getQuestion(quiz);
+        answer(quiz, answerId(second, "Rigtigt"), 200);
+        var third = getQuestion(quiz);
         long thirdId = questionId(third);
 
         database.inTransaction(em -> em.createNativeMutationQuery("""
@@ -146,8 +152,8 @@ class QuestionPresentationTest {
         try {
             acknowledge(quiz, 3, token(quiz), 202);
             var feedback = answer(quiz, answerId(third, "Rigtigt"), 200);
-            assertEquals(6, feedback.path("totalScore").asInt());
-            fourth = feedback.path("nextRound");
+            assertEquals(3_000, feedback.path("totalScore").asInt());
+            fourth = getQuestion(quiz);
             acknowledge(quiz, 4, token(quiz), 202);
             awaitHistory(scenario, 3);
             assertEquals(Set.of(questionId(first), questionId(second), questionId(fourth)), history(scenario).keySet());
@@ -159,7 +165,8 @@ class QuestionPresentationTest {
         }
 
         acknowledge(quiz, 3, token(quiz), 202);
-        var fifth = answer(quiz, answerId(fourth, "Rigtigt"), 200).path("nextRound");
+        answer(quiz, answerId(fourth, "Rigtigt"), 200);
+        var fifth = getQuestion(quiz);
         acknowledge(quiz, 5, token(quiz), 202);
         awaitHistory(scenario, 5);
 
@@ -191,7 +198,7 @@ class QuestionPresentationTest {
             var feedback = answer(registered, answerId(round, "Rigtigt"), 200);
             assertTrue(feedback.path("correct").asBoolean());
             assertEquals(current == 5, feedback.path("finished").asBoolean());
-            round = feedback.path("nextRound");
+            if (current < 5) round = getQuestion(registered);
         }
         assertTrue(history(scenario).isEmpty());
         assertEquals(0, receiptMask(registered, scenario));
@@ -234,7 +241,8 @@ class QuestionPresentationTest {
             assertNull(expected.put(question, new Seen(NOW, 1)));
             acknowledge(quiz, current, token(quiz), 202);
             acknowledge(quiz, current, token(quiz), 202);
-            round = answer(quiz, answerId(round, "Rigtigt"), 200).path("nextRound");
+            answer(quiz, answerId(round, "Rigtigt"), 200);
+            if (current < 20) round = getQuestion(quiz);
         }
         acknowledge(quiz, 21, token(quiz), 400);
         acknowledge(quiz, -1, token(quiz), 400);
@@ -336,6 +344,12 @@ class QuestionPresentationTest {
         return JSON.readTree(given().port(app.port()).header("X-Quiz-Token", token(quiz)).contentType(ContentType.JSON)
                 .body(Map.of("answerId", answerId)).post("/quizzes/" + quiz.path("sessionId").asInt() + "/answer")
                 .then().statusCode(status).extract().asString());
+    }
+
+    private static JsonNode getQuestion(JsonNode quiz) throws Exception {
+        return JSON.readTree(given().port(app.port()).header("X-Quiz-Token", token(quiz))
+                .get("/quizzes/" + quiz.path("sessionId").asInt() + "/question")
+                .then().statusCode(200).extract().asString());
     }
 
     private static String token(JsonNode quiz) {

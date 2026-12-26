@@ -14,6 +14,9 @@ import jakarta.persistence.EntityManagerFactory;
 import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.*;
 
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -68,7 +71,7 @@ class QuizControllerTest {
 
 
         app = new ApplicationConfig()
-                .createApp(emf, new TokenService("test-secret"))
+                .createApp(emf, new TokenService("test-secret"), Clock.fixed(Instant.EPOCH, ZoneOffset.UTC), false)
                 .start(0);
     }
 
@@ -239,7 +242,7 @@ class QuizControllerTest {
         int pointsEarned = response.getInt("pointsEarned");
         int totalScore = response.getInt("totalScore");
 
-        assertEquals(correct ? 2 : 0, pointsEarned);
+        assertEquals(correct ? 1_000 : 0, pointsEarned);
         assertEquals(pointsEarned, totalScore);
     }
 
@@ -269,7 +272,7 @@ class QuizControllerTest {
                     .then()
                     .statusCode(200)
                     .body("finished", equalTo(i == 4))
-                    .body("maxScore", i == 4 ? equalTo(10) : nullValue());
+                    .body("maxScore", i == 4 ? equalTo(5_000) : nullValue());
         }
 
         quizRequest(quiz)
@@ -360,7 +363,7 @@ class QuizControllerTest {
                 .body("answeredQuestions", equalTo(0)).body("score", equalTo(0)).body("finished", equalTo(false));
         quizRequest(quiz).contentType(ContentType.JSON)
                 .body(Map.of("answerId", correctAnswer)).post(quiz.path("answer")).then().statusCode(200)
-                .body("totalScore", equalTo(2));
+                .body("totalScore", equalTo(1_000));
     }
 
     @Test

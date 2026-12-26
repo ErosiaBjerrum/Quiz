@@ -241,7 +241,7 @@ class QuestionControllerTest {
         client().body(settings).post("/quizzes").then().statusCode(400).body("code", equalTo("NOT_ENOUGH_QUESTIONS"));
         client().header("X-Quiz-Token", participant).body(Map.of("answerId", answerId.longValue()))
                 .post("/quizzes/" + quiz + "/answer").then().statusCode(200)
-                .body("correct", equalTo(true)).body("pointsEarned", equalTo(2));
+                .body("correct", equalTo(true)).body("pointsEarned", allOf(greaterThanOrEqualTo(500), lessThanOrEqualTo(1_000)));
         var entries = history.findForSelection(Set.of(adminId), Set.of((long) currentId));
         assertEquals(1, entries.size());
         assertEquals(1L, entries.getFirst().viewCount());
@@ -356,6 +356,118 @@ class QuestionControllerTest {
     }
 
     @Test
+    void webpPreviewIsPrivateCanBeCorrectedAndIsRemovedAfterCommit() {
+        String data = "UklGRkAAAABXRUJQVlA4TDQAAAAvlcAYAA9wiPffIN8lev5DC2wjSYozREb+GeG1i/dITkT/R6KqZVRVVX8HAADmsW31/DkE";
+        var image = Map.of("mimeType", "image/webp", "data", data);
+        var flag = draft("Hvilket land?", "EASY");
+        flag.put("image", image);
+        var text = draft("Hvilket land?", "EASY");
+        var batch = List.of(flag, text);
+        String id = UUID.randomUUID().toString();
+        String query = "?importId=" + id;
+        var preview = admin().body(batch).post(IMPORT + "/preview" + query).then().statusCode(200)
+                .body("status", contains("valid", "valid"))
+                .body("[0].thumbnail", startsWith("data:image/jpeg;base64,"))
+                .body("[0].draft.image", not(hasKey("data")))
+                .body("[1].thumbnail", nullValue()).extract().jsonPath();
+        assertEquals(0, imageCount());
+        String path = IMPORT + "/" + id + "/images/" + preview.getString("[0].draft.image.ref");
+        byte[] expected = Base64.getDecoder().decode(data);
+        assertArrayEquals(expected, admin().get(path).then().statusCode(200)
+                .header("Content-Type", startsWith("image/webp")).header("Cache-Control", "no-store")
+                .extract().asByteArray());
+        client().get(path).then().statusCode(401);
+        client(userToken).get(path).then().statusCode(403);
+        database.inTransaction(em -> em.createNativeMutationQuery("UPDATE app_users SET role = 'ADMIN'").executeUpdate());
+        client(userToken).get(path).then().statusCode(400);
+        client(userToken).delete(IMPORT + "/" + id).then().statusCode(204);
+
+        Map<String, Object> edited = preview.getMap("[0].draft");
+        edited.put("difficulty", "HARD");
+        var selection = List.of(edited, text);
+        client(userToken).body(selection).post(IMPORT + query).then().statusCode(400);
+        admin().body(selection).post(IMPORT + "/preview" + query + "&recheck=true").then().statusCode(200)
+                .body("status", contains("valid", "valid")).body("[0].draft.difficulty", equalTo("HARD"));
+        admin().body(List.of(edited, edited)).post(IMPORT + query).then().statusCode(409);
+        assertEquals(0, imageCount());
+        admin().get(path).then().statusCode(200);
+        admin().body(selection).post(IMPORT + query).then().statusCode(201).body("imported", equalTo(2));
+        admin().get(path).then().statusCode(400);
+        admin().body(selection).post(IMPORT + query).then().statusCode(400);
+        String stored = admin().queryParam("hasImage", true).get(BANK).then().statusCode(200)
+                .body("rows[0].difficulty", equalTo("HARD")).extract().path("rows[0].imagePath");
+        assertArrayEquals(expected, client().get(stored).then().statusCode(200)
+                .header("Content-Type", startsWith("image/webp")).extract().asByteArray());
+        admin().body(batch).post(IMPORT).then().statusCode(409);
+        assertEquals(1, imageCount());
+    }
+
+    @Test
+    void invalidImagesRemainInvalidAfterCorrectionsAndCancelRemovesPreview() throws Exception {
+        var bad = draft("Dårligt billede", "HARD");
+        bad.put("image", Map.of("mimeType", "image/webp", "data", "%%%"));
+        var good = draft("Godt billede", "EASY");
+        good.put("image", image("png"));
+        String id = UUID.randomUUID().toString();
+        String query = "?importId=" + id;
+        var preview = admin().body(List.of(good, bad)).post(IMPORT + "/preview" + query).then().statusCode(200)
+                .body("status", contains("valid", "invalid")).body("[1].message", containsString("Base64"))
+                .body("[1].thumbnail", nullValue()).extract().jsonPath();
+        String path = IMPORT + "/" + id + "/images/" + preview.getString("[0].draft.image.ref");
+        var edited = preview.getList("draft");
+        admin().body(edited).post(IMPORT + "/preview" + query + "&recheck=true").then().statusCode(200)
+                .body("status", contains("valid", "invalid"));
+        admin().body(edited).post(IMPORT + query).then().statusCode(400);
+        assertEquals(0, imageCount());
+        admin().get(path).then().statusCode(200);
+        admin().delete(IMPORT + "/" + id).then().statusCode(204);
+        admin().get(path).then().statusCode(400);
+        admin().body(edited).post(IMPORT + query).then().statusCode(400);
+        assertEquals(0, imageCount());
+    }
+
+    @Test
+    void duplicatesUseBothTextAndImageIncludingManualAndInactiveQuestions() throws Exception {
+        var plain = draft("Hvilken by?", "HARD");
+        var first = draft("Hvilken by?", "HARD");
+        first.put("image", image("png"));
+        var second = draft("Hvilken by?", "HARD");
+        second.put("image", image("jpeg"));
+        var otherText = draft("En anden tekst?", "HARD");
+        otherText.put("image", first.get("image"));
+        var duplicate = draft(" HVILKEN   BY? ", "EASY");
+        duplicate.put("image", Map.of("mimeType", "image/png", "data", image("png").split(",")[1]));
+        var batch = List.of(plain, first, second, otherText, duplicate);
+        admin().body(batch).post(IMPORT + "/preview").then().statusCode(200)
+                .body("status", contains("valid", "valid", "valid", "valid", "duplicate"));
+        admin().body(batch).post(IMPORT).then().statusCode(409);
+        assertEquals(0, imageCount());
+        int id = admin().body(first).post(BANK).then().statusCode(201).extract().path("id");
+        admin().body(Map.of("active", false)).patch(BANK + "/" + id + "/active").then().statusCode(200);
+        admin().body(batch).post(IMPORT + "/preview").then().statusCode(200)
+                .body("status", contains("valid", "duplicate", "valid", "valid", "duplicate"));
+        var remaining = List.of(plain, second, otherText);
+        admin().body(remaining).post(IMPORT).then().statusCode(201).body("imported", equalTo(3));
+        admin().body(remaining).post(IMPORT).then().statusCode(409);
+        admin().body(batch).post(IMPORT + "/preview").then().statusCode(200)
+                .body("status", everyItem(equalTo("duplicate")));
+        assertEquals(3, imageCount());
+
+        var edit = draft("Hvilken by?", "EASY");
+        int newId = admin().body(edit).put(BANK + "/" + id).then().statusCode(200)
+                .body("imagePath", notNullValue()).extract().path("id");
+        edit.put("image", null);
+        admin().body(edit).put(BANK + "/" + newId).then().statusCode(409);
+        admin().body(second).put(BANK + "/" + newId).then().statusCode(409);
+        assertEquals(3, imageCount());
+    }
+
+    private long imageCount() {
+        return database.fromSession(em -> em.createQuery("SELECT count(i) FROM QuestionImage i", Long.class)
+                .getSingleResult());
+    }
+
+    @Test
     void imports500InOneTransactionAndPagesInCreationOrder() {
         var batch = IntStream.rangeClosed(1, 500).mapToObj(index -> draft("Testspørgsmål " + index, "VERY_HARD")).toList();
         admin().body(batch).post(IMPORT + "/preview").then().statusCode(200)
@@ -407,7 +519,7 @@ class QuestionControllerTest {
                 .then().statusCode(409);
         client().header("X-Quiz-Token", participant).body(Map.of("answerId", answerId.longValue()))
                 .post("/quizzes/" + quiz + "/answer").then().statusCode(200)
-                .body("correct", equalTo(true)).body("pointsEarned", equalTo(2));
+                .body("correct", equalTo(true)).body("pointsEarned", allOf(greaterThanOrEqualTo(500), lessThanOrEqualTo(1_000)));
 
         var history = new QuestionHistoryDAO(database);
         history.recordPresentation(new QuestionHistoryDAO.Presentation(quiz, adminId, 1, higherId), Instant.now());

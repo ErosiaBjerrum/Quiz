@@ -87,7 +87,7 @@ class QuizWebSocketControllerTest {
         QuizService service = new QuizService(new QuizSessionDAO(emf),
                 new ContestantQuizSessionDAO(emf), new QuestionDAO(emf),
                 new PersonalizedQuestionSelection(new QuestionHistoryDAO(emf), Clock.systemUTC()),
-                new QuestionPresentationService(new QuestionHistoryDAO(emf), Clock.systemUTC()));
+                new QuestionPresentationService(new QuestionHistoryDAO(emf), Clock.systemUTC()), Clock.systemUTC());
         cleanupController = new QuizWebSocketController(service, ticketClock::get);
         app.start(0);
     }
@@ -387,9 +387,10 @@ class QuizWebSocketControllerTest {
                 }
                 JsonNode question = host.nextMessage("QUESTION");
                 assertEquals(question, guest.nextMessage("QUESTION"));
-                assertEquals(30_000, question.get("deadline").asLong() - question.get("serverTime").asLong());
-                assertEquals(question.get("serverTime"), question.get("answerStart"));
-                assertFalse(question.has("presentation"));
+                assertEquals(30_000, question.get("deadline").asLong() - question.get("answerStart").asLong());
+                assertEquals(question.path("presentation").path("duration").asLong(),
+                        question.path("answerStart").asLong() - question.path("serverTime").asLong());
+                assertTrue(question.has("presentation"));
                 assertTrue(System.nanoTime() - startedAt >= TimeUnit.SECONDS.toNanos(5));
 
                 for (String token : List.of("", "invalid-participant", otherRoomToken, singleplayerToken)) {
@@ -803,7 +804,7 @@ class QuizWebSocketControllerTest {
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
                 while (!sessions.getById(sessionId).isFinished() && System.nanoTime() < deadline) Thread.sleep(25);
                 for (var player : players.getAllBySessionId(sessionId)) {
-                    assertEquals(nextRound ? 2 : 0, player.getScore());
+                    assertScoreForCorrectAnswers(nextRound ? 1 : 0, player.getScore());
                     assertTrue(player.isAnsweredCurrentQuestion());
                     assertNotNull(player.getSelectedAnswerId());
                     assertNotNull(player.getAnswerElapsedMillis());
@@ -941,8 +942,8 @@ class QuizWebSocketControllerTest {
                 var sessions = new QuizSessionDAO(emf);
                 var players = new ContestantQuizSessionDAO(emf);
                 assertEquals(QuizPhase.RESULT, sessions.getById(sessionId).getPhase());
-                assertEquals(2, players.getByToken(ticket(room)).getScore());
-                assertEquals(guestScored ? 2 : 0, players.getByToken(guestToken).getScore());
+                assertScoreForCorrectAnswers(1, players.getByToken(ticket(room)).getScore());
+                assertScoreForCorrectAnswers(guestScored ? 1 : 0, players.getByToken(guestToken).getScore());
 
                 host.send("NEXT");
                 host.send("NEXT");
@@ -1010,7 +1011,7 @@ class QuizWebSocketControllerTest {
                 host.send("NEXT");
                 JsonNode nextQuestion = staying.await("QUESTION");
                 assertNotEquals(firstQuestion.path("question").get("id"), nextQuestion.path("question").get("id"));
-                assertEquals(30_000, nextQuestion.get("deadline").asLong() - nextQuestion.get("serverTime").asLong());
+                assertEquals(30_000, nextQuestion.get("deadline").asLong() - nextQuestion.get("answerStart").asLong());
                 assertTrue(nextQuestion.get("deadline").asLong() >= firstQuestion.get("deadline").asLong());
 
                 host.closeGracefully();
@@ -1188,7 +1189,7 @@ class QuizWebSocketControllerTest {
                 var playerParticipation = new ContestantQuizSessionDAO(emf).getByToken(playerToken);
                 assertNull(playerParticipation.getUser());
                 assertEquals("Anonym 1", playerParticipation.getContestant().getUsername());
-                assertEquals(4, playerParticipation.getScore());
+                assertScoreForCorrectAnswers(2, playerParticipation.getScore());
             }
         }
     }
@@ -1231,7 +1232,7 @@ class QuizWebSocketControllerTest {
                 awaitViewCount(hostUser, secondId);
                 assertEquals(Map.of(secondId, 1L), viewCounts(hostUser));
                 var hostParticipation = new ContestantQuizSessionDAO(emf).getByToken(ticket(room));
-                assertEquals(2, hostParticipation.getScore());
+                assertScoreForCorrectAnswers(1, hostParticipation.getScore());
 
                 emf.unwrap(SessionFactory.class).inTransaction(em -> em.createNativeMutationQuery("""
                         ALTER TABLE user_question_history DROP CONSTRAINT test_fail_first_history
@@ -1293,7 +1294,7 @@ class QuizWebSocketControllerTest {
                     guest.send("ANSWER:" + correct);
                     guest.await("ANSWER_RECEIVED");
                     assertTrue(host.await("FEEDBACK").path("correct").asBoolean());
-                    assertEquals(2, participants.getByToken(ticket(room)).getScore());
+                    assertScoreForCorrectAnswers(1, participants.getByToken(ticket(room)).getScore());
                     em.getTransaction().commit();
                 }
 
@@ -1380,7 +1381,7 @@ class QuizWebSocketControllerTest {
                     expired.send("AUTH:" + firstToken);
                     expired.assertRoomAccessDenied();
                 }
-                assertEquals(2, players.getByToken(hostToken).getScore());
+                assertScoreForCorrectAnswers(1, players.getByToken(hostToken).getScore());
 
                 host.send("NEXT");
                 host.await("QUESTION");
@@ -1498,7 +1499,7 @@ class QuizWebSocketControllerTest {
                         var feedback = feedbackResume.await("STATE").path("data");
                         assertTrue(feedback.path("answerRegistered").asBoolean());
                         assertFalse(feedback.path("feedback").path("correct").asBoolean());
-                        assertEquals(2, players.getByToken(hostToken).getScore());
+                        assertScoreForCorrectAnswers(1, players.getByToken(hostToken).getScore());
                         assertEquals(0, players.getByToken(guestToken).getScore());
                         hostResume.send("NEXT");
                         assertEquals(2, feedbackResume.await("QUESTION").path("progress").path("current").asInt());
@@ -1520,7 +1521,7 @@ class QuizWebSocketControllerTest {
                 host.authenticate(hostToken);
                 guest.authenticate(guestToken);
                 host.send("START");
-                completeClassicReplayRound(host, guest);
+                completeReplayRound(host, guest);
                 host.send("REPLAY");
                 int nextId = host.await("REPLAY_CONFIGURATION").path("room").path("sessionId").asInt();
                 guest.close();
@@ -1662,9 +1663,7 @@ class QuizWebSocketControllerTest {
                         assertEquals(board, guest.nextMessage("LEADERBOARD"));
                         assertEquals(json.valueToTree(Map.of("current", 5, "total", 10)), board.path("progress"));
                         assertFalse(board.has("nextAction"));
-                        assertEquals(json.valueToTree(List.of(new QuizService.Standing("Afgående", 10, 1),
-                                new QuizService.Standing("Gæst", 10, 1), new QuizService.Standing("Vært", 10, 1))),
-                                board.path("rows"));
+                        assertLeaderboardScores(board.path("rows"), Set.of("Afgående", "Gæst", "Vært"), 5);
 
                         host.send("NEXT");
                         assertEquals("Use the current quiz screen to continue", host.nextMessage("ERROR").path("message").asText());
@@ -1674,8 +1673,7 @@ class QuizWebSocketControllerTest {
                     } else if (number == 10) {
                         JsonNode result = host.nextMessage("QUIZ_FINISHED");
                         assertEquals(result, guest.nextMessage("QUIZ_FINISHED"));
-                        assertEquals(json.valueToTree(List.of(new QuizService.Standing("Gæst", 20, 1),
-                                new QuizService.Standing("Vært", 20, 1))), result.path("rows"));
+                        assertLeaderboardScores(result.path("rows"), Set.of("Gæst", "Vært"), 10);
                     }
                 }
             }
@@ -1738,7 +1736,7 @@ class QuizWebSocketControllerTest {
             var participants = new ContestantQuizSessionDAO(emf).getAllBySessionId(sessionId);
             assertEquals(Set.of("aNoNyM 1", "Anonym 2", "Anonym 3"), Set.copyOf(participants.stream()
                     .map(p -> p.getContestant().getUsername()).toList()));
-            assertEquals(List.of(10, 10, 10), participants.stream().map(ContestantQuizSession::getScore).toList());
+            participants.forEach(player -> assertScoreForCorrectAnswers(5, player.getScore()));
             assertTrue(participants.stream().allMatch(p -> p.getUser() == null));
         }
     }
@@ -1824,7 +1822,7 @@ class QuizWebSocketControllerTest {
     void resumeDuringSpeedPresentationPreservesTheOriginalAnswerWindow() throws Exception {
         try (HttpClient http = HttpClient.newHttpClient()) {
             JsonNode room = post(http, "/quizzes/rooms", Map.of("username", "Vært", "numberOfQuestions", 5,
-                    "difficulties", List.of("EASY"), "scoringMode", "SPEED_BONUS"), 201);
+                    "difficulties", List.of("EASY")), 201);
             int sessionId = room.path("sessionId").asInt();
             String guestToken = join(http, room.path("roomCode").asText(), "Gæst");
             try (QuizSocket host = new QuizSocket(http, sessionId);
@@ -1834,6 +1832,8 @@ class QuizWebSocketControllerTest {
                 host.send("START");
                 JsonNode original = guest.await("QUESTION");
                 host.await("QUESTION");
+                guest.sendImmediately("ANSWER:" + answerId(original.path("question"), "Rigtigt"));
+                assertAnswerError(guest, "QUESTION_NOT_STARTED", "Question is not open for answers yet");
                 guest.close();
                 host.await("PRESENCE", data -> data.path("disconnectedNames").size() == 1);
                 try (QuizSocket resumed = new QuizSocket(http, sessionId)) {
@@ -1884,7 +1884,7 @@ class QuizWebSocketControllerTest {
                 second.send(answer);
                 host.await("FEEDBACK");
                 second.await("FEEDBACK");
-                assertEquals(2, players.getByToken(firstToken).getScore());
+                assertScoreForCorrectAnswers(1, players.getByToken(firstToken).getScore());
                 host.send("NEXT");
                 JsonNode next = host.await("QUESTION");
                 second.await("QUESTION");
@@ -1903,14 +1903,14 @@ class QuizWebSocketControllerTest {
                         JsonNode restored = formerHost.await("STATE");
                         assertFalse(restored.path("room").path("isHost").asBoolean());
                         assertEquals(next.path("deadline"), restored.path("data").path("deadline"));
-                        assertEquals(2, players.getByToken(hostToken).getScore());
+                        assertScoreForCorrectAnswers(1, players.getByToken(hostToken).getScore());
                         String secondAnswer = "ANSWER:" + answerId(next.path("question"), "Rigtigt");
                         firstResume.send(secondAnswer);
                         second.send(secondAnswer);
                         formerHost.send(secondAnswer);
                         formerHost.await("FEEDBACK");
                         firstResume.await("FEEDBACK");
-                        assertEquals(4, players.getByToken(hostToken).getScore());
+                        assertScoreForCorrectAnswers(2, players.getByToken(hostToken).getScore());
                         formerHost.send("NEXT");
                         assertEquals("Only the host can continue", formerHost.await("ERROR").path("message").asText());
                         firstResume.send("NEXT");
@@ -1925,7 +1925,7 @@ class QuizWebSocketControllerTest {
                         formerHost.await("PRESENCE", data -> data.path("soloChoice").asBoolean());
                         formerHost.send("SOLO_END");
                         JsonNode result = formerHost.await("QUIZ_FINISHED");
-                        assertEquals(4, result.path("rows").get(0).path("score").asInt());
+                        assertScoreForCorrectAnswers(2, result.path("rows").get(0).path("score").asInt());
                         assertTrue(new QuizSessionDAO(emf).getById(sessionId).isFinished());
                     }
                 }
@@ -1966,6 +1966,9 @@ class QuizWebSocketControllerTest {
     }
 
     private void sendTogether(SocketCommand... commands) throws Exception {
+        for (var command : commands) {
+            command.socket().awaitAnswerWindow(command.message());
+        }
         CompletableFuture<Void> start = new CompletableFuture<>();
         var sends = Arrays.stream(commands)
                 .map(command -> start.thenComposeAsync(ignored -> command.socket().socket.sendText(command.message(), true)))
@@ -2044,7 +2047,7 @@ class QuizWebSocketControllerTest {
                 pending.authenticate(pendingToken);
                 int acceptedId = participants.getByToken(acceptedToken).getContestant().getId();
                 host.send("START");
-                var firstRound = completeClassicReplayRound(host, accepted, declined, pending);
+                var firstRound = completeReplayRound(host, accepted, declined, pending);
                 Set<Long> firstQuestions = firstRound.ids();
                 assertEquals(5, firstQuestions.size());
                 for (JsonNode row : firstRound.standings()) {
@@ -2062,7 +2065,7 @@ class QuizWebSocketControllerTest {
                 assertNotEquals(previousId, next.getId());
                 assertEquals(hostId, next.getHostContestantId());
                 assertNull(sessions.getById(previousId).getRoomCode());
-                assertEquals(10, participants.getByToken(hostToken).getScore());
+                assertScoreForCorrectAnswers(5, participants.getByToken(hostToken).getScore());
                 assertTrue(participants.getAllBySessionId(next.getId()).stream().allMatch(player -> player.getScore() == 0));
                 assertTrue(participants.getAllBySessionId(next.getId()).stream()
                         .anyMatch(player -> player.getContestant().getId() == acceptedId));
@@ -2080,7 +2083,7 @@ class QuizWebSocketControllerTest {
                 long categoryId = emf.unwrap(SessionFactory.class).fromSession(em ->
                         em.createQuery("SELECT c.id FROM Category c WHERE c.name = 'Geografi'", Long.class).getSingleResult());
                 var settings = Map.of("numberOfQuestions", 5, "difficulties", List.of("EASY"), "categoryIds", List.of(categoryId),
-                        "scoringMode", "CLASSIC", "questionOrder", "ASCENDING");
+                        "questionOrder", "ASCENDING");
                 var tenQuestions = new HashMap<>(settings);
                 tenQuestions.put("numberOfQuestions", 10);
                 host.send("REPLAY_PREVIEW:" + json.writeValueAsString(Map.of("key", "ten", "settings", tenQuestions)));
@@ -2103,7 +2106,7 @@ class QuizWebSocketControllerTest {
                     assertEquals(4, participants.getAllBySessionId(next.getId()).size());
                     host.send("START_WITHOUT_PENDING");
                     pending.await("REPLAY_EXCLUDED");
-                    Set<Long> secondQuestions = completeClassicReplayRound(host, accepted, newcomer).ids();
+                    Set<Long> secondQuestions = completeReplayRound(host, accepted, newcomer).ids();
                     assertEquals(5, secondQuestions.size());
                     assertTrue(java.util.Collections.disjoint(firstQuestions, secondQuestions));
                     assertEquals(3, participants.getAllBySessionId(next.getId()).size());
@@ -2125,17 +2128,15 @@ class QuizWebSocketControllerTest {
                     host.await("REPLAY_START_CONFIRM");
                     host.send("START_WITHOUT_PENDING");
                     newcomer.await("REPLAY_EXCLUDED");
-                    assertEquals(firstQuestions, completeClassicReplayRound(host, accepted).ids());
+                    assertEquals(firstQuestions, completeReplayRound(host, accepted).ids());
 
                     host.send("REPLAY");
                     host.await("REPLAY_CONFIGURATION");
                     accepted.await("REPLAY_INVITATION");
                     accepted.send("REPLAY_ACCEPT");
                     accepted.await("REPLAY_LOBBY");
-                    var speedSettings = new HashMap<>(settings);
-                    speedSettings.put("scoringMode", "SPEED_BONUS");
-                    host.send("REPLAY_CONFIGURE:" + json.writeValueAsString(speedSettings));
-                    assertEquals("SPEED_BONUS", host.await("REPLAY_LOBBY").path("scoringMode").asText());
+                    host.send("REPLAY_CONFIGURE:" + json.writeValueAsString(settings));
+                    assertFalse(host.await("REPLAY_LOBBY").has("scoringMode"));
                     host.send("START");
                     assertTrue(host.await("QUESTION").has("presentation"));
                     var fourth = sessions.getById(sessions.getByRoomCode(code).getId());
@@ -2158,7 +2159,7 @@ class QuizWebSocketControllerTest {
                 ready.authenticate(join(http, code, "Peter"));
                 pending.authenticate(join(http, code, "Freja"));
                 host.send("START");
-                completeClassicReplayRound(host, ready, pending);
+                completeReplayRound(host, ready, pending);
                 host.send("REPLAY");
                 host.await("REPLAY_CONFIGURATION");
                 ready.await("REPLAY_INVITATION");
@@ -2179,7 +2180,7 @@ class QuizWebSocketControllerTest {
 
     private record ReplayRound(Set<Long> ids, JsonNode standings) {}
 
-    private ReplayRound completeClassicReplayRound(QuizSocket host, QuizSocket... guests) throws Exception {
+    private ReplayRound completeReplayRound(QuizSocket host, QuizSocket... guests) throws Exception {
         Set<Long> ids = new HashSet<>();
         for (int round = 0; round < 5; round++) {
             JsonNode question = host.await("QUESTION").path("question");
@@ -2310,6 +2311,26 @@ class QuizWebSocketControllerTest {
         return json.valueToTree(Map.of("participants", participants, "canStart", canStart, "avatarIds", Map.of()));
     }
 
+    private static void assertScoreForCorrectAnswers(int correct, int score) {
+        assertTrue(score >= correct * 500 && score <= correct * 1_000, "Unexpected score " + score);
+    }
+
+    private static void assertLeaderboardScores(JsonNode rows, Set<String> names, int correct) {
+        var observed = new HashSet<String>();
+        int previousScore = Integer.MAX_VALUE;
+        int rank = 0;
+        for (JsonNode row : rows) {
+            assertTrue(observed.add(row.path("name").asText()));
+            int score = row.path("score").asInt();
+            assertScoreForCorrectAnswers(correct, score);
+            assertTrue(score <= previousScore);
+            if (score < previousScore) rank++;
+            assertEquals(rank, row.path("rank").asInt());
+            previousScore = score;
+        }
+        assertEquals(names, observed);
+    }
+
     private class QuizSocket implements WebSocket.Listener, AutoCloseable {
         private final LinkedBlockingQueue<JsonNode> messages = new LinkedBlockingQueue<>();
         private final CompletableFuture<Integer> closeCode = new CompletableFuture<>();
@@ -2317,6 +2338,7 @@ class QuizWebSocketControllerTest {
         private final CompletableFuture<Boolean> admission = new CompletableFuture<>();
         private final StringBuilder pendingText = new StringBuilder();
         private final WebSocket socket;
+        private volatile long answerStart;
 
         QuizSocket(HttpClient client, int sessionId) throws Exception {
             this(client, sessionId, app.port());
@@ -2379,6 +2401,12 @@ class QuizWebSocketControllerTest {
                 } catch (IOException exception) {
                     throw new AssertionError("Invalid WebSocket JSON", exception);
                 }
+                var type = message.path("type").asText();
+                var dataBody = message.path("data");
+                if ("QUESTION".equals(type)) answerStart = dataBody.path("answerStart").asLong();
+                if ("STATE".equals(type) && "QUESTION".equals(dataBody.path("type").asText())) {
+                    answerStart = dataBody.path("data").path("answerStart").asLong();
+                }
                 messages.add(message);
                 if ("READY".equals(message.path("type").asText())) admission.complete(true);
                 pendingText.setLength(0);
@@ -2388,6 +2416,17 @@ class QuizWebSocketControllerTest {
         }
 
         void send(String message) throws Exception {
+            awaitAnswerWindow(message);
+            sendImmediately(message);
+        }
+
+        void awaitAnswerWindow(String message) throws InterruptedException {
+            if (message.startsWith("ANSWER:")) {
+                Thread.sleep(Math.max(0, answerStart - System.currentTimeMillis() + 10));
+            }
+        }
+
+        void sendImmediately(String message) throws Exception {
             socket.sendText(message, true).get(5, TimeUnit.SECONDS);
         }
 

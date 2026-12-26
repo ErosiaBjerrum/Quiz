@@ -9,6 +9,7 @@ import bybjerrum.dao.QuestionDAO;
 import bybjerrum.dao.QuestionHistoryDAO;
 import bybjerrum.routes.QuestionRoutes;
 import bybjerrum.service.QuestionAdminService;
+import bybjerrum.service.QuestionImports;
 import bybjerrum.service.CategoryAdminService;
 import bybjerrum.service.QuestionPresentationService;
 import bybjerrum.service.PersonalizedQuestionSelection;
@@ -87,14 +88,16 @@ public class ApplicationConfig {
                 participationDAO,
                 questionDAO,
                 new PersonalizedQuestionSelection(questionHistory, clock),
-                presentations
+                presentations, clock
         );
 
         QuizController quizController =
                 new QuizController(quizService, categoryDAO, sessions);
 
         var questionRoutes = new QuestionRoutes(new QuestionController(questionDAO));
-        var administration = new QuestionAdminController(sessions, new QuestionAdminService(emf));
+        var bank = new QuestionAdminService(emf);
+        var imports = new QuestionImports(bank, clock);
+        var administration = new QuestionAdminController(sessions, bank, imports);
         var categoryAdminController = new CategoryAdminController(categoryDAO, categoryAdministration);
 
         QuizWebSocketController webSocketController =
@@ -134,6 +137,8 @@ public class ApplicationConfig {
             config.routes.apiBuilder(categoryRoutes.getRoutes());
             config.routes.ws("/ws/quiz/{sessionId}", webSocketController::register);
             config.events.serverStarting(quizSessionDAO::closeAbandonedMultiplayerRooms);
+            config.events.serverStarting(imports::start);
+            config.events.serverStopped(imports::stop);
             config.events.serverStarting(webSocketController::startMaintenance);
             config.events.serverStopped(webSocketController::stop);
             config.events.serverStopped(presentations::stop);

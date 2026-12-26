@@ -59,8 +59,7 @@ public class QuizSession {
     private Integer roomSeriesId;
     private Boolean replayAvailable;
 
-    @Enumerated(EnumType.STRING)
-    private ScoringMode scoringMode;
+    private Long answerStartMillis;
 
     @Enumerated(EnumType.STRING)
     private QuestionOrder questionOrder;

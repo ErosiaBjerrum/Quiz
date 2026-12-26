@@ -7,6 +7,7 @@ import bybjerrum.entity.Role;
 import bybjerrum.security.AuthSessions;
 import bybjerrum.service.QuestionAdminService;
 import bybjerrum.service.QuestionImageUpload;
+import bybjerrum.service.QuestionImports;
 import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -20,6 +21,7 @@ import lombok.RequiredArgsConstructor;
 import java.io.IOException;
 import java.util.Base64;
 import java.util.Map;
+import java.util.UUID;
 
 import static io.javalin.apibuilder.ApiBuilder.*;
 
@@ -34,12 +36,15 @@ public class QuestionAdminController {
     }
     private final AuthSessions sessions;
     private final QuestionAdminService bank;
+    private final QuestionImports imports;
 
     public void requireAdmin(Context ctx) {
         ctx.header("Cache-Control", "no-store");
-        if (sessions.requireUser(ctx).getRole() != Role.ADMIN) {
+        var user = sessions.requireUser(ctx);
+        if (user.getRole() != Role.ADMIN) {
             throw new ForbiddenResponse("Administration kræver en administratorkonto.");
         }
+        ctx.attribute("adminId", user.getId());
     }
 
     public EndpointGroup routes() {
@@ -67,9 +72,30 @@ public class QuestionAdminController {
             });
             patch("questions/active", ctx -> ctx.json(Map.of("updated", bank.setActiveBatch(read(ctx)))));
             patch("questions/active/filtered", ctx -> ctx.json(Map.of("updated", bank.setActiveForFilter(filter(ctx), read(ctx)))));
-            post("questions/import/preview", ctx -> ctx.json(bank.preview(read(ctx))));
-            post("questions/import", ctx -> ctx.status(201).json(Map.of("imported", bank.importBatch(read(ctx)))));
+            post("questions/import/preview", ctx -> ctx.json(imports.preview(importKey(ctx),
+                    "true".equals(ctx.queryParam("recheck")), ctx.bodyInputStream(), ctx.req().getContentLengthLong())));
+            post("questions/import", ctx -> {
+                int count = imports.commit(importKey(ctx), ctx.queryParam("importId") != null,
+                        ctx.bodyInputStream(), ctx.req().getContentLengthLong());
+                ctx.status(201).json(Map.of("imported", count));
+            });
+            get("questions/import/{importId}/progress", ctx ->
+                    ctx.json(Map.of("processed", imports.progress(importKey(ctx)))));
+            get("questions/import/{importId}/images/{ref}", ctx -> {
+                var image = imports.image(importKey(ctx), QuestionImports.reference(ctx.pathParam("ref")));
+                ctx.header("X-Content-Type-Options", "nosniff");
+                ctx.contentType(image.getMediaType()).result(image.getContent());
+            });
+            delete("questions/import/{importId}", ctx -> {
+                imports.discard(importKey(ctx));
+                ctx.status(204);
+            });
         });
+    }
+
+    private static QuestionImports.Key importKey(Context ctx) {
+        String id = ctx.pathParamMap().getOrDefault("importId", ctx.queryParam("importId"));
+        return new QuestionImports.Key(ctx.attribute("adminId"), id == null ? UUID.randomUUID() : QuestionImports.reference(id));
     }
 
     private void list(Context ctx) {

@@ -8,4 +8,5 @@ import lombok.Setter;
 public class AnswerRequestDTO {
 
     private Long answerId;
+    private Integer round;
 }

@@ -4,7 +4,9 @@ import jakarta.persistence.*;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.NoArgsConstructor;
+import org.hibernate.annotations.ListIndexBase;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -58,6 +60,16 @@ public class QuizSession {
     private Integer hostContestantId;
     private Integer roomSeriesId;
     private Boolean replayAvailable;
+
+    @Column(updatable = false)
+    private Integer teamCount;
+
+    @ElementCollection(fetch = FetchType.EAGER)
+    @CollectionTable(name = "quiz_team", joinColumns = @JoinColumn(name = "quiz_session_id"))
+    @OrderColumn(name = "team_number", nullable = false)
+    @ListIndexBase(1)
+    @Column(name = "name", nullable = false, length = 15)
+    private List<String> teamNames = new ArrayList<>();
 
     private Long answerStartMillis;
 

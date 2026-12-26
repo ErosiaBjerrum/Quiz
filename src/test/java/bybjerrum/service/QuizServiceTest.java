@@ -4,6 +4,7 @@ import bybjerrum.config.HibernateConfig;
 import bybjerrum.dao.*;
 import bybjerrum.dto.QuizAnswerResponseDTO;
 import bybjerrum.dto.StartQuizRequestDTO;
+import bybjerrum.dto.TeamSetupDTO;
 import bybjerrum.entity.*;
 import bybjerrum.mapper.AnswerOptions;
 import io.javalin.http.HttpResponseException;
@@ -275,7 +276,7 @@ class QuizServiceTest {
     }
 
     @Test
-    void singleplayerAndMultiplayerScoreTheSameAnswerTimes() {
+    void allThreeGameModesScoreTheSameAnswerTimes() {
         var solo = quizService.startQuizWithFilters("Solo", 5, List.of(Difficulty.EASY), List.of());
         int soloId = solo.getQuizSession().getId();
         String soloToken = solo.getParticipantToken();
@@ -305,6 +306,63 @@ class QuizServiceTest {
         assertEquals(List.of(new QuizService.Standing("Host", fast.getPointsEarned(), 1),
                 new QuizService.Standing("Player2", slow.getPointsEarned(), 2)), quizService.getMultiplayerStandings(roomId));
         assertEquals(1_749, slow.getTotalScore());
+
+        var captain = quizService.createMultiplayerRoomWithFilters("Host", 5, List.of(Difficulty.EASY),
+                List.of(), null, null, null, 2);
+        var player = joinPlayer(captain.getQuizSession());
+        int teamRoom = captain.getQuizSession().getId();
+        var connected = Set.of(captain.getParticipantToken(), player.getParticipantToken());
+        var setup = new TeamSetupDTO(List.of(
+                new TeamSetupDTO.Team(1, "Nord", List.of(captain.getId())),
+                new TeamSetupDTO.Team(2, "Syd", List.of(player.getId()))));
+        var teamQuiz = quizService.startMultiplayerQuiz(teamRoom, captain.getParticipantToken(), connected, connected, setup);
+        long teamCorrect = optionId(teamRoom, teamQuiz.session().getQuestions().getFirst(), true);
+        quizService.submitMultiplayerAnswer(teamRoom, captain.getParticipantToken(), teamCorrect, 31);
+        quizService.submitMultiplayerAnswer(teamRoom, player.getParticipantToken(), teamCorrect, 15_000);
+        quizService.removeRoomPlayer(teamRoom, player.getParticipantToken());
+        assertThrows(HttpResponseException.class,
+                () -> quizService.requireRoomParticipant(teamRoom, player.getParticipantToken()));
+        assertTrue(quizService.haveAllParticipantsAnswered(teamRoom));
+        assertNotNull(quizService.finishMultiplayerQuestionOnTimeout(teamRoom, 0));
+        assertNull(quizService.finishMultiplayerQuestionOnTimeout(teamRoom, 0));
+        var standings = quizService.getMultiplayerStandings(teamRoom);
+        assertEquals(List.of(fast.getPointsEarned(), slow.getPointsEarned()),
+                standings.stream().map(QuizService.Standing::score).toList());
+        assertTrue(standings.getLast().members().getFirst().leftGame());
+
+        quizService.nextMultiplayerQuestion(teamRoom, captain.getParticipantToken());
+        var timeout = quizService.finishMultiplayerQuestionOnTimeout(teamRoom, 1);
+        assertEquals(Set.of(captain.getParticipantToken()), timeout.playerAnswers().keySet());
+        assertNull(timeout.playerAnswers().get(captain.getParticipantToken()).answerId());
+        assertEquals(standings, quizService.getMultiplayerStandings(teamRoom));
+    }
+
+    @Test
+    void teamScoreAccumulatesTheAverageOfEachQuestion() {
+        var host = quizService.createMultiplayerRoomWithFilters("Host", 5, List.of(Difficulty.EASY),
+                List.of(), null, null, null, 2);
+        int id = host.getQuizSession().getId();
+        var partner = joinPlayer(host.getQuizSession());
+        var opponent = quizService.joinMultiplayerRoom(id, "Bo", UUID.randomUUID().toString());
+        var connected = Set.of(host.getParticipantToken(), partner.getParticipantToken(), opponent.getParticipantToken());
+        var setup = new TeamSetupDTO(List.of(
+                new TeamSetupDTO.Team(1, "Nord", List.of(host.getId(), partner.getId())),
+                new TeamSetupDTO.Team(2, "Syd", List.of(opponent.getId()))));
+        var quiz = quizService.startMultiplayerQuiz(id, host.getParticipantToken(), connected, connected, setup);
+
+        long first = optionId(id, quiz.session().getQuestions().getFirst(), true);
+        quizService.submitMultiplayerAnswer(id, host.getParticipantToken(), first, 12_000);
+        quizService.submitMultiplayerAnswer(id, partner.getParticipantToken(), first, 24_000);
+        quizService.finishMultiplayerQuestionOnTimeout(id, 0);
+        assertEquals((800 + 600) / 2, quizService.getMultiplayerStandings(id).getFirst().score());
+
+        var second = quizService.nextMultiplayerQuestion(id, host.getParticipantToken());
+        quizService.submitMultiplayerAnswer(id, host.getParticipantToken(), optionId(id, second, true), 18_000);
+        quizService.submitMultiplayerAnswer(id, partner.getParticipantToken(), optionId(id, second, false), 1_000);
+        quizService.finishMultiplayerQuestionOnTimeout(id, 1);
+        var north = quizService.getMultiplayerStandings(id).getFirst();
+        assertEquals(700 + (700 + 0) / 2, north.score());
+        assertEquals(List.of(1500, 600), north.members().stream().map(TeamService.Member::score).toList());
     }
 
     @Test

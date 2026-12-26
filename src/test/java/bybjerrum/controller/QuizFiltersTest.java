@@ -157,10 +157,52 @@ class QuizFiltersTest {
         for (JsonNode room : List.of(host, guest)) {
             assertEquals(count, room.path("numberOfQuestions").asInt());
             assertFalse(room.has("scoringMode"));
+            assertFalse(room.hasNonNull("teamCount"));
         }
         assertEquals(host.path("sessionId"), guest.path("sessionId"));
         assertEquals(host.path("roomCode"), guest.path("roomCode"));
         assertNotEquals(host.path("participantToken"), guest.path("participantToken"));
+    }
+
+    @Test
+    void nullTeamCountIsOrdinaryMultiplayer() throws Exception {
+        var request = new HashMap<>(settings("Vært", 5));
+        request.put("teamCount", null);
+        JsonNode host = post("/quizzes/rooms", request, 201);
+        assertFalse(host.hasNonNull("teamCount"));
+        HibernateConfig.getEntityManagerFactoryForTest().unwrap(SessionFactory.class).inSession(em -> {
+            var room = em.find(QuizSession.class, host.get("sessionId").asInt());
+            assertNull(room.getTeamCount());
+            assertTrue(room.getTeamNames().isEmpty());
+        });
+    }
+
+    @Test
+    void roomCodeDeterminesTeamModeForJoiningPlayers() throws Exception {
+        var request = new HashMap<>(settings("Vært", 5));
+        request.put("teamCount", 2);
+        JsonNode host = post("/quizzes/rooms", request, 201);
+        JsonNode guest = post("/quizzes/rooms/join",
+                Map.of("username", "Gæst", "roomCode", host.get("roomCode").asText()), 200);
+        assertEquals(2, host.path("teamCount").asInt());
+        assertEquals(2, guest.path("teamCount").asInt());
+        assertEquals(host.get("sessionId"), guest.get("sessionId"));
+        HibernateConfig.getEntityManagerFactoryForTest().unwrap(SessionFactory.class).inSession(em -> {
+            var room = em.find(QuizSession.class, host.get("sessionId").asInt());
+            assertEquals(2, room.getTeamCount());
+            assertEquals(List.of("Hold 1", "Hold 2"), room.getTeamNames());
+        });
+    }
+
+    @Test
+    void onlyMultiplayerAcceptsAnIntegerTeamCountFromTwoThroughEight() throws Exception {
+        var request = new HashMap<>(settings("Vært", 5));
+        for (Object invalid : List.of(1, 9, 2.5, "2", true, 4_294_967_298L)) {
+            request.put("teamCount", invalid);
+            post("/quizzes/rooms", request, 400);
+        }
+        request.put("teamCount", 2);
+        post("/quizzes", request, 400);
     }
 
     @Test

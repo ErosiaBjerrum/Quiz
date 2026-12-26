@@ -1,6 +1,10 @@
 package bybjerrum.config;
 
+import bybjerrum.dao.ContestantQuizSessionDAO;
+import bybjerrum.dao.QuizSessionDAO;
+import bybjerrum.entity.Contestant;
 import bybjerrum.entity.Question;
+import bybjerrum.entity.QuizPhase;
 import bybjerrum.entity.QuizSession;
 import bybjerrum.entity.User;
 import org.flywaydb.core.Flyway;
@@ -23,6 +27,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -49,7 +54,7 @@ class FlywayMigrationTest {
         try (var database = HibernateConfig.createMigratedSessionFactory(properties);
              var connection = connect(properties)) {
             assertEquals("validate", database.getProperties().get("hibernate.hbm2ddl.auto"));
-            assertEquals(List.of("1:SQL", "2:SQL", "3:SQL", "4:SQL", "5:SQL", "6:SQL", "7:SQL", "8:SQL", "9:SQL", "10:SQL", "11:SQL"), migrationHistory(connection));
+            assertEquals(List.of("1:SQL", "2:SQL", "3:SQL", "4:SQL", "5:SQL", "6:SQL", "7:SQL", "8:SQL", "9:SQL", "10:SQL", "11:SQL", "12:SQL"), migrationHistory(connection));
             assertEquals(List.of("1"), query(connection, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'app_users'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%role%'"));
             execute(connection, readResource("/schema/6c-data.sql"));
             database.inSession(session -> {
@@ -60,7 +65,7 @@ class FlywayMigrationTest {
         }
         DatabaseMigrations.migrate(properties);
         try (var connection = connect(properties)) {
-            assertEquals(11, migrationHistory(connection).size());
+            assertEquals(12, migrationHistory(connection).size());
         }
     }
 
@@ -82,7 +87,7 @@ class FlywayMigrationTest {
             assertEquals(before, snapshot(connection, true));
             try (var database = HibernateConfig.createMigratedSessionFactory(properties)) {
                 assertEquals("validate", database.getProperties().get("hibernate.hbm2ddl.auto"));
-                assertEquals(List.of("5:BASELINE", "6:SQL", "7:SQL", "8:SQL", "9:SQL", "10:SQL", "11:SQL"), migrationHistory(connection));
+                assertEquals(List.of("5:BASELINE", "6:SQL", "7:SQL", "8:SQL", "9:SQL", "10:SQL", "11:SQL", "12:SQL"), migrationHistory(connection));
                 assertEquals(before, snapshot(connection, true));
                 assertEquals(List.of("0"), query(connection, """
                         SELECT count(*) FROM quizsession
@@ -95,7 +100,7 @@ class FlywayMigrationTest {
                 });
             }
             DatabaseMigrations.migrate(properties);
-            assertEquals(List.of("5:BASELINE", "6:SQL", "7:SQL", "8:SQL", "9:SQL", "10:SQL", "11:SQL"), migrationHistory(connection));
+            assertEquals(List.of("5:BASELINE", "6:SQL", "7:SQL", "8:SQL", "9:SQL", "10:SQL", "11:SQL", "12:SQL"), migrationHistory(connection));
             assertEquals(before, snapshot(connection, true));
             assertEquals(List.of("3"), query(connection, "INSERT INTO category(name) VALUES ('New category') RETURNING id"));
         }
@@ -112,7 +117,7 @@ class FlywayMigrationTest {
             assertEquals(6, DatabaseMigrations.checkBaseline(properties));
             DatabaseMigrations.baseline(properties, 6);
             try (var database = HibernateConfig.createMigratedSessionFactory(properties)) {
-                assertEquals(List.of("6:BASELINE", "7:SQL", "8:SQL", "9:SQL", "10:SQL", "11:SQL"), migrationHistory(connection));
+                assertEquals(List.of("6:BASELINE", "7:SQL", "8:SQL", "9:SQL", "10:SQL", "11:SQL", "12:SQL"), migrationHistory(connection));
                 assertEquals(before, snapshot(connection, true));
                 assertEquals(List.of("RANDOM"), query(connection, "SELECT questionorder FROM quizsession WHERE id = 2"));
             }
@@ -127,11 +132,13 @@ class FlywayMigrationTest {
         HibernateConfig.getAnnotationConfiguration(legacyMapping);
         try (var database = legacyMapping.buildSessionFactory();
              var connection = connect(properties)) {
-            // Recreate the legacy Hibernate schema before avatars and category administration were introduced.
+            // Recreate the Hibernate schema used by installations at V7.
             execute(connection, """
+                    DROP TABLE quiz_team;
+                    ALTER TABLE contestantquizsession DROP COLUMN teamnumber, DROP COLUMN leftgame;
                     ALTER TABLE app_users DROP COLUMN avatarid;
                     ALTER TABLE contestant DROP COLUMN avatarid;
-                    ALTER TABLE quizsession DROP COLUMN answerstartmillis,
+                    ALTER TABLE quizsession DROP COLUMN teamcount, DROP COLUMN answerstartmillis,
                         ADD COLUMN scoringmode varchar(255) CHECK (scoringmode IN ('CLASSIC', 'SPEED_BONUS'));
                     ALTER TABLE category DROP COLUMN active, DROP COLUMN icon_key;
                     DROP TABLE category_icon;
@@ -146,7 +153,7 @@ class FlywayMigrationTest {
             assertFalse(hasHistory(connection));
             DatabaseMigrations.baseline(properties, 7);
             try (var database = HibernateConfig.createMigratedSessionFactory(properties)) {
-                assertEquals(List.of("7:BASELINE", "8:SQL", "9:SQL", "10:SQL", "11:SQL"), migrationHistory(connection));
+                assertEquals(List.of("7:BASELINE", "8:SQL", "9:SQL", "10:SQL", "11:SQL", "12:SQL"), migrationHistory(connection));
                 assertEquals(before, snapshot(connection, false));
             }
             assertThrows(IllegalStateException.class, () -> DatabaseMigrations.baseline(properties, 7));
@@ -163,7 +170,7 @@ class FlywayMigrationTest {
             execute(connection, readResource("/schema/6c-data.sql"));
             var before = snapshot(connection, false);
             try (var database = HibernateConfig.createMigratedSessionFactory(properties)) {
-                assertEquals(11, migrationHistory(connection).size());
+                assertEquals(12, migrationHistory(connection).size());
                 assertEquals(before, snapshot(connection, false));
                 assertEquals(List.of("0"), query(connection, "SELECT count(*) FROM app_users WHERE avatarid IS NOT NULL"));
                 assertEquals(List.of("0"), query(connection, "SELECT count(*) FROM contestant WHERE avatarid IS NOT NULL"));
@@ -187,13 +194,73 @@ class FlywayMigrationTest {
             execute(connection, "INSERT INTO category(name) VALUES ('90''erne'), ('Film og tv'), ('Ny kategori')");
             var before = snapshot(connection, false);
             try (var database = HibernateConfig.createMigratedSessionFactory(properties)) {
-                assertEquals(11, migrationHistory(connection).size());
+                assertEquals(12, migrationHistory(connection).size());
                 assertEquals(before, snapshot(connection, false));
                 assertEquals(List.of("geography", "default", "90s", "film-tv", "default"),
                         query(connection, "SELECT icon_key FROM category ORDER BY id"));
                 assertEquals(List.of("5"), query(connection, "SELECT count(*) FROM category WHERE active"));
                 assertEquals(List.of("0"), query(connection, "SELECT count(*) FROM category_icon"));
             }
+        }
+    }
+
+    @Test
+    void upgradesV11WithoutAssigningTeamsOrChangingExistingScores() throws Exception {
+        var properties = isolatedSchema("flyway_teams_v11");
+        Flyway.configure().dataSource(properties.getProperty("hibernate.connection.url"),
+                        properties.getProperty("hibernate.connection.username"), properties.getProperty("hibernate.connection.password"))
+                .locations("classpath:db/migration").target("11").load().migrate();
+        try (var connection = connect(properties)) {
+            execute(connection, readResource("/schema/6c-data.sql"));
+            var before = snapshot(connection, false);
+            DatabaseMigrations.migrate(properties);
+            assertEquals(before, snapshot(connection, false));
+            assertEquals(List.of("0"), query(connection, "SELECT count(*) FROM quiz_team"));
+            assertEquals(List.of("0"), query(connection, "SELECT count(*) FROM quizsession WHERE teamcount IS NOT NULL"));
+            assertEquals(List.of("0"), query(connection, "SELECT count(*) FROM contestantquizsession WHERE teamnumber IS NOT NULL OR leftgame"));
+            assertThrows(SQLException.class, () -> execute(connection, "UPDATE quizsession SET teamcount = 9 WHERE id = 2"));
+            assertThrows(SQLException.class, () -> execute(connection, "UPDATE contestantquizsession SET teamnumber = 1 WHERE id = 2"));
+        }
+    }
+
+    @Test
+    void migratedSchemaKeepsTeamNumbersAndNamesAcrossStartAndReplay() throws Exception {
+        var properties = isolatedSchema("flyway_team_replay");
+        try (var database = HibernateConfig.createMigratedSessionFactory(properties);
+             var connection = connect(properties)) {
+            execute(connection, readResource("/schema/6c-data.sql"));
+            var rooms = new QuizSessionDAO(database);
+            var participants = new ContestantQuizSessionDAO(database);
+            var room = new QuizSession(1, null, null);
+            room.setTeamCount(2);
+            room.getTeamNames().addAll(List.of("Hold 1", "Hold 2"));
+            var host = rooms.createMultiplayerRoom(room, new Contestant("Alice"), null);
+            var guest = participants.admitToRoom(room.getId(), "guest-token", null, null, (session, players) -> "Bob");
+            var tokens = Set.of(host.getParticipantToken(), guest.getParticipantToken());
+            rooms.startMultiplayerRoom(room.getId(), tokens, (em, session, players) -> {
+                session.getTeamNames().clear();
+                session.getTeamNames().addAll(List.of("Rød", "Blå"));
+                players.forEach(player -> player.setTeamNumber(player.getId() == host.getId() ? 2 : 1));
+                return List.of(em.find(Question.class, 1L));
+            });
+            assertEquals(2, participants.getByToken(host.getParticipantToken()).getTeamNumber());
+            assertEquals(List.of("1:Rød", "2:Blå"), query(connection, "SELECT team_number || ':' || name FROM quiz_team ORDER BY team_number"));
+            rooms.withLockedRoomParticipants(room.getId(), (session, players) -> {
+                session.setPhase(QuizPhase.FINISHED);
+                session.setFinished(true);
+                session.setReplayAvailable(true);
+                players.forEach(player -> player.setLeftGame(player.getId() == guest.getId()));
+                return null;
+            });
+            var replay = rooms.replayRoom(room.getId(), host.getParticipantToken(), tokens);
+            var next = rooms.getById(replay.sessionId());
+            assertEquals(2, next.getTeamCount());
+            assertEquals(List.of("Rød", "Blå"), next.getTeamNames());
+            assertEquals(Set.of(host.getParticipantToken()), replay.players().keySet());
+            assertNull(participants.getAllBySessionId(next.getId()).getFirst().getTeamNumber());
+            var departed = participants.getByToken(guest.getParticipantToken());
+            assertTrue(departed.isLeftGame());
+            assertEquals(1, departed.getTeamNumber());
         }
     }
 
@@ -213,7 +280,7 @@ class FlywayMigrationTest {
             assertEquals(7, DatabaseMigrations.checkBaseline(properties));
             DatabaseMigrations.baseline(properties, 7);
             try (var database = HibernateConfig.createMigratedSessionFactory(properties)) {
-                assertEquals(List.of("7:BASELINE", "8:SQL", "9:SQL", "10:SQL", "11:SQL"), migrationHistory(connection));
+                assertEquals(List.of("7:BASELINE", "8:SQL", "9:SQL", "10:SQL", "11:SQL", "12:SQL"), migrationHistory(connection));
                 assertEquals(before, snapshot(connection, false));
                 assertThrows(SQLException.class, () -> execute(connection, "UPDATE app_users SET role = 'INVALID' WHERE id = 1"));
             }
@@ -307,7 +374,8 @@ class FlywayMigrationTest {
             String row = "to_jsonb(t)";
             if (table.equals("app_users") || table.equals("contestant")) row += " - 'avatarid'";
             if (table.equals("category")) row += " - 'active' - 'icon_key'";
-            if (table.equals("quizsession")) row += " - 'answerstartmillis'";
+            if (table.equals("quizsession")) row += " - 'answerstartmillis' - 'teamcount'";
+            if (table.equals("contestantquizsession")) row += " - 'teamnumber' - 'leftgame'";
             if (ignoreNewColumns && table.equals("quizsession")) row += " - 'questionorder' - 'roomseriesid' - 'replayavailable'";
             result.put(table, query(connection, "SELECT (" + row + ")::text FROM " + table + " t ORDER BY 1"));
         }

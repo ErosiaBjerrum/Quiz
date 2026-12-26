@@ -119,6 +119,9 @@ public class QuizController {
 
     private ContestantQuizSession createSession(Context ctx, boolean multiplayer) {
         StartQuizRequestDTO request = readSetupRequest(ctx, StartQuizRequestDTO.class);
+        if (!multiplayer && request.getTeamCount() != null) {
+            throw new BadRequestResponse("Holdspil kræver et multiplayerrum.");
+        }
         var user = ctx.header("Authorization") == null ? null : sessions.requireUser(ctx);
         String username = user == null ? request.getUsername() : user.getDisplayName();
         String avatarId = user == null ? AvatarIds.validate(request.getAvatarId()) : user.getAvatarId();
@@ -135,7 +138,8 @@ public class QuizController {
         }
 
         return multiplayer
-                ? quizService.createMultiplayerRoomWithFilters(username, count, difficulties, categories, userId, request.getQuestionOrder(), avatarId)
+                ? quizService.createMultiplayerRoomWithFilters(username, count, difficulties, categories, userId,
+                        request.getQuestionOrder(), avatarId, request.getTeamCount())
                 : quizService.startQuizWithFilters(username, count, difficulties, categories, userId, request.getQuestionOrder(), avatarId);
     }
 

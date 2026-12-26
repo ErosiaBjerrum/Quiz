@@ -188,7 +188,7 @@ public class QuizSessionDAO {
         });
     }
 
-    public record ReplayPlayer(String participantToken, Long userId) {}
+    public record ReplayPlayer(String participantToken, Long userId, int participantId, Integer previousTeam) {}
     public record ReplayRoom(int sessionId, String roomCode, Map<String, ReplayPlayer> players) {}
 
     public ReplayRoom replayRoom(int sessionId, String hostToken, Set<String> connectedTokens) {
@@ -205,7 +205,7 @@ public class QuizSessionDAO {
                 throw new BadRequestResponse("Quizrummet kan ikke genbruges.");
             }
             var players = ContestantQuizSessionDAO.getAllBySessionId(em, sessionId).stream()
-                    .filter(player -> connectedTokens.contains(player.getParticipantToken())).toList();
+                    .filter(player -> !player.isLeftGame() && connectedTokens.contains(player.getParticipantToken())).toList();
             if (players.stream().noneMatch(player -> hostToken.equals(player.getParticipantToken())
                     && player.getContestant().getId() == previous.getHostContestantId())) {
                 throw new ForbiddenResponse("Kun værten kan starte en ny quiz.");
@@ -213,6 +213,8 @@ public class QuizSessionDAO {
 
             var next = new QuizSession(0, null, null);
             next.setHostContestantId(previous.getHostContestantId());
+            next.setTeamCount(previous.getTeamCount());
+            next.getTeamNames().addAll(previous.getTeamNames());
             next.setRoomCode(previous.getRoomCode());
             next.setRoomSeriesId(previous.getRoomSeriesId() == null ? previous.getId() : previous.getRoomSeriesId());
             next.setQuestions(new ArrayList<>());
@@ -227,7 +229,7 @@ public class QuizSessionDAO {
                 participation.setUser(player.getUser());
                 em.persist(participation);
                 tokens.put(player.getParticipantToken(), new ReplayPlayer(participation.getParticipantToken(),
-                        player.getUser() == null ? null : player.getUser().getId()));
+                        player.getUser() == null ? null : player.getUser().getId(), participation.getId(), player.getTeamNumber()));
             }
             return new ReplayRoom(next.getId(), next.getRoomCode(), tokens);
         });

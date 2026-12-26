@@ -111,7 +111,7 @@ class PersonalizedQuestionSelectionIntegrationTest {
     }
 
     @Test
-    void measuresSelectionWithTenThousandQuestionsAndTenAccounts() {
+    void measuresSelectionWithTenThousandQuestionsAndSixteenAccounts() {
         seedBenchmark();
         var categories = database.fromSession(session -> session.createQuery(
                 "FROM Category WHERE name LIKE 'Perf %'", Category.class).getResultList());
@@ -123,8 +123,8 @@ class PersonalizedQuestionSelectionIntegrationTest {
                 SELECT count(*) FROM UserQuestionHistory WHERE id.userId IN :accounts
                 """, Long.class).setParameter("accounts", accounts).getSingleResult());
         assertEquals(10_000, candidates.size());
-        assertEquals(10, accounts.size());
-        assertEquals(72_000, historyCount);
+        assertEquals(16, accounts.size());
+        assertEquals(115_200, historyCount);
 
         var stats = database.getStatistics();
         stats.setStatisticsEnabled(true);
@@ -168,7 +168,7 @@ class PersonalizedQuestionSelectionIntegrationTest {
                 sql.executeUpdate("""
                         INSERT INTO app_users (createdAt, email, displayName, role)
                         SELECT now(), 'benchmark-' || number || '@example.test', 'Benchmark ' || number, 'USER'
-                        FROM generate_series(1, 10) AS number
+                        FROM generate_series(1, 16) AS number
                         """);
                 sql.executeUpdate("""
                         INSERT INTO category (name)

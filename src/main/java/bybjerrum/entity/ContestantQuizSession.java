@@ -4,6 +4,7 @@ import jakarta.persistence.*;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.NoArgsConstructor;
+import org.hibernate.annotations.ColumnDefault;
 
 @Entity
 @Table(uniqueConstraints = @UniqueConstraint(
@@ -28,6 +29,10 @@ public class ContestantQuizSession {
     private User user;
 
     private int score;
+    private Integer teamNumber;
+
+    @ColumnDefault("false")
+    private boolean leftGame;
 
     // Each participant gets a unique token to identify them in multiplayer
     @Column(unique = true)

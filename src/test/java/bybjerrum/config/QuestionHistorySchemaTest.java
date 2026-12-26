@@ -92,6 +92,7 @@ class QuestionHistorySchemaTest {
             execute(connection, readResource("/db/migration/V9__add_avatars.sql"));
             execute(connection, readResource("/db/migration/V10__add_category_administration.sql"));
             execute(connection, readResource("/db/migration/V11__add_singleplayer_answer_start.sql"));
+            execute(connection, readResource("/db/migration/V12__add_team_mode.sql"));
             assertEquals(List.of("0"), query(connection, "SELECT count(*) FROM quizsession WHERE questionorder IS NOT NULL"));
             assertEquals(List.of("2"), query(connection, """
                     SELECT count(*) FROM question WHERE active AND NOT replaced AND original_id IS NULL AND image_id IS NULL
@@ -162,6 +163,7 @@ class QuestionHistorySchemaTest {
             execute(connection, readResource("/db/migration/V9__add_avatars.sql"));
             execute(connection, readResource("/db/migration/V10__add_category_administration.sql"));
             execute(connection, readResource("/db/migration/V11__add_singleplayer_answer_start.sql"));
+            execute(connection, readResource("/db/migration/V12__add_team_mode.sql"));
             assertEquals(List.of("0"), query(connection, "SELECT count(*) FROM quizsession WHERE questionorder IS NOT NULL"));
             try (SessionFactory database = createMapping(url, "validate")) {
                 new QuestionHistoryDAO(database).recordPresentation(new Presentation(2, 1, 1, 2), SEEN_AT);
@@ -325,11 +327,11 @@ class QuestionHistorySchemaTest {
         var snapshot = new HashMap<String, List<String>>();
         for (String table : tables) {
             String row = table.equals("contestantquizsession")
-                    ? "to_jsonb(t) - 'last_presented_round'" : "to_jsonb(t)";
+                    ? "to_jsonb(t) - 'last_presented_round' - 'teamnumber' - 'leftgame'" : "to_jsonb(t)";
             if (table.equals("contestantquizsession") && !includeAccountLink) row += " - 'user_id'";
             if (table.equals("category")) row += " - 'active' - 'icon_key'";
             if (table.equals("question")) row += " - 'active' - 'replaced' - 'image_id' - 'original_id'";
-            if (table.equals("quizsession")) row += " - 'questionorder' - 'roomseriesid' - 'replayavailable' - 'answerstartmillis'";
+            if (table.equals("quizsession")) row += " - 'questionorder' - 'roomseriesid' - 'replayavailable' - 'answerstartmillis' - 'teamcount'";
             if (table.equals("app_users") || table.equals("contestant")) row += " - 'avatarid'";
             snapshot.put(table, query(connection, "SELECT (" + row + ")::text FROM " + table + " t ORDER BY 1"));
         }

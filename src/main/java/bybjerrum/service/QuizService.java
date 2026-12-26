@@ -3,9 +3,11 @@ package bybjerrum.service;
 import bybjerrum.dto.QuizAnswerResponseDTO;
 import bybjerrum.dto.QuizRoundDTO;
 import bybjerrum.dto.StartQuizRequestDTO;
+import bybjerrum.dto.TeamSetupDTO;
 import bybjerrum.entity.*;
 import bybjerrum.mapper.AnswerOptions;
 import bybjerrum.mapper.QuestionMapper;
+import com.fasterxml.jackson.annotation.JsonInclude;
 
 import java.time.InstantSource;
 import java.util.ArrayList;
@@ -45,7 +47,7 @@ public class QuizService {
     private final PersonalizedQuestionSelection questionSelection;
     private final QuestionPresentationService presentations;
     private final InstantSource clock;
-    private static final int MAX_PLAYERS = 10;
+    private static final int MAX_PLAYERS = 16;
     private static final int MIN_PLAYERS = 2;
 
     public ContestantQuizSession startQuizWithFilters(String username, int numberOfQuestions,
@@ -294,8 +296,17 @@ public class QuizService {
     public ContestantQuizSession createMultiplayerRoomWithFilters(String username, int numberOfQuestions,
                                                         List<Difficulty> difficulties, List<Category> categories,
                                                         Long userId, QuestionOrder questionOrder, String avatarId) {
+        return createMultiplayerRoomWithFilters(username, numberOfQuestions, difficulties, categories,
+                userId, questionOrder, avatarId, null);
+    }
+
+    public ContestantQuizSession createMultiplayerRoomWithFilters(String username, int numberOfQuestions,
+                                                        List<Difficulty> difficulties, List<Category> categories,
+                                                        Long userId, QuestionOrder questionOrder, String avatarId,
+                                                        Integer teamCount) {
         String name = validateMultiplayerName(username);
         QuizSession session = sessionWithSettings(name, numberOfQuestions, difficulties, categories);
+        TeamService.initialize(session, teamCount);
         requireQuestionCount(questionDAO.countQuestionsForFilters(difficulties, categories), numberOfQuestions,
                 "Not enough questions available");
         session.getDifficultyFilters().addAll(difficulties);
@@ -384,27 +395,41 @@ public class QuizService {
 
     public List<String> getRoomParticipants(int sessionId, String participantToken, Set<String> connectedTokens) {
         QuizSession session = requireRoomParticipant(sessionId, participantToken).getQuizSession();
-        return connectedPlayers(session, connectedTokens).stream()
+        return connectedPlayers(session, connectedTokens, contestantQuizSessionDAO.getAllBySessionId(sessionId)).stream()
                 .map(player -> player.getContestant().getUsername()).toList();
     }
 
-    public record LobbyStatus(List<String> participants, boolean canStart, Map<String, String> avatarIds) {}
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record LobbyStatus(List<String> participants, boolean canStart, Map<String, String> avatarIds,
+                              Integer teamCount, List<String> teamNames, Map<String, Integer> participantIds,
+                              List<String> pendingNames, Boolean configuring, Integer numberOfQuestions) {}
 
-    public record ReplayLobbyStatus(List<String> participants, List<String> pendingNames, boolean canStart,
-                                    boolean configuring, int numberOfQuestions,
-                                    Map<String, String> avatarIds) {}
+    public LobbyStatus getLobbyStatus(int sessionId, Set<String> connectedTokens) {
+        return getLobbyStatus(sessionId, connectedTokens, Set.of(), null);
+    }
 
-    public ReplayLobbyStatus getReplayLobbyStatus(int sessionId, Set<String> connectedTokens,
-                                                  Set<String> pendingTokens, boolean configuring) {
+    public LobbyStatus getLobbyStatus(int sessionId, Set<String> connectedTokens,
+                                      Set<String> pendingTokens, Boolean configuring) {
         QuizSession session = getMultiplayerRoom(sessionId);
-        var players = connectedPlayers(session, connectedTokens);
-        var pendingNames = players.stream().filter(player -> pendingTokens.contains(player.getParticipantToken()))
+        var all = contestantQuizSessionDAO.getAllBySessionId(sessionId);
+        var players = connectedPlayers(session, connectedTokens, all);
+        var pendingNames = all.stream().filter(player -> pendingTokens.contains(player.getParticipantToken()))
+                .sorted(Comparator.comparingInt(player -> player.getContestant().getId()))
                 .map(player -> player.getContestant().getUsername()).toList();
         boolean hostConnected = players.stream()
                 .anyMatch(player -> player.getContestant().getId() == session.getHostContestantId());
-        return new ReplayLobbyStatus(players.stream().map(player -> player.getContestant().getUsername()).toList(),
-                pendingNames, !configuring && hostConnected && players.size() - pendingNames.size() >= MIN_PLAYERS,
-                configuring, session.getNumberOfQuestions(), playerAvatars(players));
+        long ready = players.stream().filter(player -> !pendingTokens.contains(player.getParticipantToken())).count();
+        Integer count = session.getTeamCount();
+        boolean canStart = session.getPhase() == QuizPhase.LOBBY && hostConnected && !Boolean.TRUE.equals(configuring)
+                && (count == null ? ready >= MIN_PLAYERS : ready >= count && players.size() == all.size());
+        Map<String, Integer> ids = null;
+        if (count != null) {
+            ids = new LinkedHashMap<>();
+            for (var player : players) ids.put(player.getContestant().getUsername(), player.getId());
+        }
+        return new LobbyStatus(players.stream().map(player -> player.getContestant().getUsername()).toList(),
+                canStart, playerAvatars(players), count, count == null ? null : session.getTeamNames(), ids,
+                configuring == null ? null : pendingNames, configuring, configuring == null ? null : session.getNumberOfQuestions());
     }
 
     public QuizSessionDAO.ReplayRoom replayRoom(int sessionId, String hostToken, Set<String> connectedTokens) {
@@ -415,7 +440,10 @@ public class QuizService {
 
     private record ReplayFilters(List<Difficulty> difficulties, List<Category> categories) {}
 
-    private ReplayFilters replayFilters(EntityManager em, StartQuizRequestDTO request) {
+    private ReplayFilters replayFilters(EntityManager em, QuizSession room, StartQuizRequestDTO request) {
+        if (request.getTeamCount() != null && !request.getTeamCount().equals(room.getTeamCount())) {
+            throw new BadRequestResponse("Antallet af hold er låst i dette rum.");
+        }
         validateSettings("Vært", request.getNumberOfQuestions());
         if (request.getDifficulties() == null || request.getDifficulties().isEmpty()
                 || request.getDifficulties().stream().anyMatch(Objects::isNull) || request.getCategoryIds() == null
@@ -433,7 +461,7 @@ public class QuizService {
     public ReplayPreview previewReplay(int sessionId, String token, StartQuizRequestDTO request) {
         return quizSessionDAO.withLockedRoomParticipants(sessionId, (em, room, players) -> {
             requireReplayConfiguration(room, findParticipant(players, token));
-            var filters = replayFilters(em, request);
+            var filters = replayFilters(em, room, request);
             var candidates = questionDAO.getQuestionsForFilters(em, filters.difficulties(), filters.categories());
             var history = new RoomQuestionHistory(quizSessionDAO.previouslyPresentedQuestionIds(em, room));
             int amount = request.getNumberOfQuestions();
@@ -444,7 +472,7 @@ public class QuizService {
     public void configureReplay(int sessionId, String token, StartQuizRequestDTO request) {
         quizSessionDAO.withLockedRoomParticipants(sessionId, (em, room, players) -> {
             requireReplayConfiguration(room, findParticipant(players, token));
-            var filters = replayFilters(em, request);
+            var filters = replayFilters(em, room, request);
             int amount = request.getNumberOfQuestions();
             requireQuestionCount(questionDAO.getQuestionsForFilters(em, filters.difficulties(), filters.categories()).size(),
                     amount, "Der er ikke nok spørgsmål til dine valg. Prøv færre spørgsmål eller et bredere filter.");
@@ -470,15 +498,6 @@ public class QuizService {
         }
     }
 
-    public LobbyStatus getLobbyStatus(int sessionId, Set<String> connectedTokens) {
-        QuizSession session = getMultiplayerRoom(sessionId);
-        var players = connectedPlayers(session, connectedTokens);
-        boolean hostConnected = players.stream()
-                .anyMatch(player -> player.getContestant().getId() == session.getHostContestantId());
-        return new LobbyStatus(players.stream().map(player -> player.getContestant().getUsername()).toList(),
-                hostConnected && canStartMultiplayerQuiz(session, connectedTokens), playerAvatars(players));
-    }
-
     private Map<String, String> playerAvatars(List<ContestantQuizSession> players) {
         Map<String, String> avatars = new LinkedHashMap<>();
         for (var player : players) {
@@ -488,17 +507,13 @@ public class QuizService {
         return avatars;
     }
 
-    private List<ContestantQuizSession> connectedPlayers(QuizSession session, Set<String> connectedTokens) {
+    private List<ContestantQuizSession> connectedPlayers(QuizSession session, Set<String> connectedTokens,
+                                                        List<ContestantQuizSession> players) {
         int hostId = session.getHostContestantId();
-        return contestantQuizSessionDAO.getAllBySessionId(session.getId())
-                .stream()
-                .filter(participation -> connectedTokens.contains(participation.getParticipantToken()))
+        return players.stream()
+                .filter(p -> !p.isLeftGame() && connectedTokens.contains(p.getParticipantToken()))
                 .sorted(Comparator.comparing(participation -> participation.getContestant().getId() != hostId))
                 .toList();
-    }
-
-    private boolean canStartMultiplayerQuiz(QuizSession session, Set<String> connectedTokens) {
-        return session.getPhase() == QuizPhase.LOBBY && connectedTokens.size() >= MIN_PLAYERS;
     }
 
     public ContestantQuizSession requireRoomParticipant(int sessionId, String participantToken) {
@@ -513,6 +528,7 @@ public class QuizService {
 
     public List<RoomPlayer> getRoomPlayers(int sessionId) {
         return contestantQuizSessionDAO.getAllBySessionId(sessionId).stream()
+                .filter(player -> !player.isLeftGame())
                 .map(player -> new RoomPlayer(player.getParticipantToken(), player.getContestant().getId(),
                         player.getContestant().getUsername()))
                 .sorted(Comparator.comparingInt(RoomPlayer::contestantId)).toList();
@@ -527,7 +543,16 @@ public class QuizService {
 
     public void removeRoomPlayer(int sessionId, String token) {
         var player = requireRoomParticipant(sessionId, token);
-        if (player.getQuizSession().getPhase() != QuizPhase.FINISHED) contestantQuizSessionDAO.delete(player);
+        if (player.getQuizSession().getPhase() == QuizPhase.FINISHED) return;
+        if (player.getTeamNumber() == null) {
+            contestantQuizSessionDAO.delete(player);
+            return;
+        }
+        // Keep the accepted answer until the round is scored, and the score for all later standings.
+        quizSessionDAO.withLockedRoomParticipants(sessionId, (room, players) -> {
+            findParticipant(players, token).setLeftGame(true);
+            return null;
+        });
     }
 
     public Long getRegisteredOption(int sessionId, String token) {
@@ -557,7 +582,16 @@ public class QuizService {
 
     public QuizSession startMultiplayerQuiz(int sessionId, String participantToken, Set<String> connectedTokens,
                                              Set<String> retainedTokens) {
-        return quizSessionDAO.startMultiplayerRoom(sessionId, connectedTokens, retainedTokens, (em, session, players) -> {
+        return startMultiplayerQuiz(sessionId, participantToken, connectedTokens, retainedTokens, null).session();
+    }
+
+    public record Team(int number, String name) {}
+    public record StartedQuiz(QuizSession session, Map<String, Team> teamsByToken) {}
+
+    public StartedQuiz startMultiplayerQuiz(int sessionId, String participantToken, Set<String> connectedTokens,
+                                            Set<String> retainedTokens, TeamSetupDTO setup) {
+        Map<String, Team> teams = new LinkedHashMap<>();
+        var quiz = quizSessionDAO.startMultiplayerRoom(sessionId, connectedTokens, retainedTokens, (em, session, players) -> {
             if (session == null || session.getHostContestantId() == null) {
                 throw new NotFoundResponse("Quizrummet findes ikke.");
             }
@@ -567,6 +601,16 @@ public class QuizService {
             if (session.getPhase() != QuizPhase.LOBBY) throw new BadRequestResponse("Quizzen er allerede startet.");
             if (session.getNumberOfQuestions() == 0) throw new BadRequestResponse("Værten gør en ny quiz klar.");
             if (players.size() < MIN_PLAYERS) throw new BadRequestResponse("Der skal være mindst 2 spillere for at starte.");
+            if (session.getTeamCount() != null && !connectedTokens.equals(retainedTokens)) {
+                throw new BadRequestResponse("Afvent gentilslutning eller udløb af de reserverede pladser.");
+            }
+            TeamService.assign(session, players, setup);
+            if (session.getTeamCount() != null) {
+                for (var player : players) {
+                    int number = player.getTeamNumber();
+                    teams.put(player.getParticipantToken(), new Team(number, session.getTeamNames().get(number - 1)));
+                }
+            }
 
             var userIds = players.stream()
                     .filter(player -> player.getUser() != null)
@@ -591,6 +635,7 @@ public class QuizService {
             orderQuestions(questions, session.getQuestionOrder());
             return questions;
         });
+        return new StartedQuiz(quiz, teams);
     }
 
     private ContestantQuizSession getParticipant(
@@ -602,7 +647,7 @@ public class QuizService {
         ContestantQuizSession participation =
                 contestantQuizSessionDAO.getByToken(participantToken);
 
-        if (participation == null ||
+        if (participation == null || participation.isLeftGame() ||
                 participation.getQuizSession().getId() != sessionId) {
             throw new ForbiddenResponse("Invalid participant token");
         }
@@ -672,8 +717,8 @@ public class QuizService {
         List<ContestantQuizSession> participants =
                 contestantQuizSessionDAO.getAllBySessionId(sessionId);
 
-        if (activeTokens != null) participants = participants.stream()
-                .filter(participant -> activeTokens.contains(participant.getParticipantToken())).toList();
+        participants = participants.stream().filter(p -> !p.isLeftGame())
+                .filter(p -> activeTokens == null || activeTokens.contains(p.getParticipantToken())).toList();
 
         if (participants.isEmpty()) {
             return false;
@@ -688,9 +733,8 @@ public class QuizService {
         return true;
     }
 
-    // Calculates scores when a question ends instead of
-    // when a player submits their answer.
-    public record PlayerAnswer(String name, Long answerId) {}
+    public record PlayerAnswer(String name, Long answerId,
+                               @JsonInclude(JsonInclude.Include.NON_NULL) Integer teamNumber) {}
     public record RoundFeedback(long correctAnswerId, int current, int total, Set<String> correctTokens,
                                 Map<String, PlayerAnswer> playerAnswers) {}
 
@@ -718,13 +762,13 @@ public class QuizService {
         Map<String, PlayerAnswer> playerAnswers = new LinkedHashMap<>();
         var options = AnswerOptions.forRound(session.getId(), session.getCurrentQuestionIndex(), question);
         for (ContestantQuizSession participant : participants) {
-
+            if (participant.isLeftGame() && !participant.isAnsweredCurrentQuestion()) continue;
             Long answerId = participant.getSelectedAnswerId();
             Long optionId = answerId == null ? null : options.entrySet().stream()
                     .filter(option -> option.getValue().getId().equals(answerId))
                     .map(Map.Entry::getKey).findFirst().orElseThrow();
             playerAnswers.put(participant.getParticipantToken(),
-                    new PlayerAnswer(participant.getContestant().getUsername(), optionId));
+                    new PlayerAnswer(participant.getContestant().getUsername(), optionId, participant.getTeamNumber()));
 
             if (answerId != null && isCorrectAnswer(question, answerId)) {
                 correctTokens.add(participant.getParticipantToken());
@@ -739,9 +783,11 @@ public class QuizService {
                 session.getCurrentQuestionIndex() + 1, session.getNumberOfQuestions(), correctTokens, playerAnswers);
     }
 
-    public record Standing(String name, int score, int rank, String avatarId) {
+    public record Standing(String name, int score, int rank, String avatarId,
+                           @JsonInclude(JsonInclude.Include.NON_NULL) Integer teamNumber,
+                           @JsonInclude(JsonInclude.Include.NON_NULL) List<TeamService.Member> members) {
         public Standing(String name, int score, int rank) {
-            this(name, score, rank, null);
+            this(name, score, rank, null, null, null);
         }
     }
 
@@ -749,22 +795,16 @@ public class QuizService {
         return getMultiplayerStandings(sessionId, Set.of());
     }
 
-    public List<Standing> getMultiplayerStandings(int sessionId, Set<String> excludedTokens) {
-        var players = contestantQuizSessionDAO.getAllBySessionId(sessionId).stream()
-                .filter(player -> !excludedTokens.contains(player.getParticipantToken()))
-                .sorted(Comparator.comparingInt(ContestantQuizSession::getScore).reversed()
-                        .thenComparing(player -> player.getContestant().getUsername()))
-                .toList();
-        var standings = new ArrayList<Standing>();
-        int rank = 0;
-        int previousScore = -1;
-        for (var player : players) {
-            int score = player.getScore();
-            if (score != previousScore) rank++;
-            standings.add(new Standing(player.getContestant().getUsername(), score, rank, player.getContestant().getAvatarId()));
-            previousScore = score;
-        }
-        return standings;
+    public List<Standing> getMultiplayerStandings(int sessionId, Set<String> formerHosts) {
+        var players = contestantQuizSessionDAO.getAllBySessionId(sessionId);
+        if (players.isEmpty()) return List.of();
+        QuizSession session = players.getFirst().getQuizSession();
+        if (session.getTeamCount() != null) return TeamService.standings(session, players, formerHosts);
+        return TeamService.rank(players.stream()
+                .filter(player -> !formerHosts.contains(player.getParticipantToken()))
+                .map(p -> new Standing(p.getContestant().getUsername(), p.getScore(), 0,
+                        p.getContestant().getAvatarId(), null, null))
+                .toList());
     }
 
     public QuizSession requireMultiplayerResult(int sessionId, String participantToken) {
@@ -845,7 +885,7 @@ public class QuizService {
     }
 
     private ContestantQuizSession findParticipant(List<ContestantQuizSession> players, String token) {
-        return players.stream().filter(player -> player.getParticipantToken().equals(token)).findFirst()
+        return players.stream().filter(player -> !player.isLeftGame() && player.getParticipantToken().equals(token)).findFirst()
                 .orElseThrow(() -> new ForbiddenResponse("Invalid participant token"));
     }
 
